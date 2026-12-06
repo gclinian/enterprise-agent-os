@@ -1,0 +1,41 @@
+[package]
+name = "enterprise-agent-os"
+version = "0.1.0"
+edition = "2021"
+description = "Enterprise multi-agent system MVP: LINE-driven task delegation with durable human-in-the-loop approval"
+publish = false
+
+[lib]
+name = "enterprise_agent_os"
+path = "src/lib.rs"
+
+[[bin]]
+name = "enterprise-agent-os"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+serde_yaml = "0.9"
+sha2 = "0.10"
+# Runtime-checked queries only (`sqlx::query` / `sqlx::query_as`): no `query!` macros,
+# so the build never needs a live database or DATABASE_URL.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

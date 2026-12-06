@@ -1,0 +1,43 @@
+# Org Directory (demo roster).
+#
+# `line_user_id` supports `${ENV_VAR:-fallback}` placeholders: when the env var is unset
+# or empty the fallback is used, so the same file works for Simulator Mode (`sim_*` ids)
+# and for a live LINE demo (real `U...` user ids copied from the server log).
+#
+# In production this file is replaced by an `OrgDirectory` adapter backed by
+# Okta / Entra ID (identity) and OpenFGA (tool permissions). See README.
+
+employees:
+  - employee_id: emp_boss
+    name: 陳總經理
+    aliases: ["陳總", "總經理", "老闆", "Boss"]
+    role: Executive
+    department: 總經理室
+    manager_id: null
+    line_user_id: "${BOSS_LINE_USER_ID:-sim_boss}"
+    allowed_tools: []
+
+  - employee_id: emp_ming
+    name: 王小明
+    aliases: ["小明", "業務小明", "Ming"]
+    role: Staff
+    department: 企業業務部
+    manager_id: emp_boss
+    line_user_id: "${STAFF_MING_LINE_USER_ID:-sim_ming}"
+    allowed_tools:
+      - query_crm_quotes
+      - check_calendar
+      - create_calendar_meeting
+      - draft_client_email
+
+  # Legal has no CRM or calendar access: demonstrates permission isolation. A task
+  # routed to 美玲 can never read sales quotes, no matter what the LLM asks for.
+  - employee_id: emp_lin
+    name: 林美玲
+    aliases: ["美玲", "法務美玲"]
+    role: Staff
+    department: 法務部
+    manager_id: emp_boss
+    line_user_id: "${STAFF_LIN_LINE_USER_ID:-sim_lin}"
+    allowed_tools:
+      - query_contract_templates
