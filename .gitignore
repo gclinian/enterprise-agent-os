@@ -1,0 +1,16 @@
+# Build output
+/target
+
+# Local secrets and runtime state
+.env
+.env.*
+!.env.example
+/data
+*.db
+*.db-shm
+*.db-wal
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/

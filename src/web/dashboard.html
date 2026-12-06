@@ -1,0 +1,833 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enterprise Agent OS · Control Tower</title>
+<link rel="icon" href="data:,">
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  :root { color-scheme: dark; }
+  html, body { background: #09090b; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif; color: #e4e4e7; overflow-x: hidden; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "PingFang TC", "Noto Sans TC", monospace; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; border-radius: 4px; }
+  details > summary { list-style: none; cursor: pointer; }
+  details > summary::-webkit-details-marker { display: none; }
+  .caret { display: inline-block; transition: transform .15s ease; }
+  details[open] > summary .caret { transform: rotate(90deg); }
+  .thin-scroll { scrollbar-width: thin; scrollbar-color: #3f3f46 transparent; }
+  .thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+  .thin-scroll::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 8px; }
+  @keyframes ringpulse { 0% { box-shadow: 0 0 0 0 rgba(56,189,248,.55); } 70% { box-shadow: 0 0 0 7px rgba(56,189,248,0); } 100% { box-shadow: 0 0 0 0 rgba(56,189,248,0); } }
+  .pulse-ring { animation: ringpulse 1.6s ease-out infinite; }
+  @keyframes rowin { from { background-color: rgba(56,189,248,.16); } to { background-color: transparent; } }
+  .row-new { animation: rowin 1.8s ease-out; }
+  .fx-btn { border: 0; cursor: pointer; transition: filter .15s, opacity .15s; }
+  .fx-btn:hover:not(:disabled) { filter: brightness(.94); }
+  .fx-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .fx-btn:focus-visible { outline: 2px solid #0ea5e9; outline-offset: 2px; }
+  pre.json { white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body class="min-h-screen antialiased">
+<header class="lg:sticky lg:top-0 z-30 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur">
+  <div class="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5">
+    <div class="flex items-center gap-2.5 min-w-0">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="1.8" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M12 22V12M3 7l9 5 9-5"/></svg>
+      <h1 class="text-[15px] font-semibold tracking-tight text-zinc-100 whitespace-nowrap">Enterprise Agent OS <span class="text-zinc-500">·</span> <span class="text-sky-300">Control Tower</span></h1>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 text-xs">
+      <span id="pill-mode" class="rounded-full px-2.5 py-0.5 ring-1 ring-zinc-700 text-zinc-400">…</span>
+      <span id="pill-llm" class="rounded-full px-2.5 py-0.5 ring-1 ring-zinc-700 text-zinc-400">LLM: …</span>
+      <span id="models" class="flex flex-wrap gap-1.5"></span>
+      <span id="version" class="mono text-[11px] text-zinc-600"></span>
+    </div>
+    <div class="ml-auto flex items-center gap-3 text-xs">
+      <span class="flex items-center gap-1.5 rounded-md bg-zinc-900 px-2 py-1 ring-1 ring-zinc-800" title="狀態為 AwaitingApproval 的任務數">待核准 <b id="cnt-await" class="mono text-amber-300">0</b></span>
+      <span class="flex items-center gap-1.5 rounded-md bg-zinc-900 px-2 py-1 ring-1 ring-zinc-800" title="已載入的稽核事件數">稽核事件 <b id="cnt-audit" class="mono text-zinc-200">0</b></span>
+      <span id="conn" class="flex items-center gap-1.5 rounded-md px-2 py-1 ring-1 ring-zinc-800" role="status" aria-live="polite"><span id="conn-dot" class="h-2 w-2 rounded-full bg-zinc-500"></span><span id="conn-text">連線中…</span></span>
+    </div>
+  </div>
+  <nav class="flex gap-1 px-4" role="tablist" aria-label="檢視">
+    <button type="button" role="tab" data-tab="tower" class="tab-btn -mb-px border-b-2 px-3 py-2 text-sm">戰情室 <span class="hidden sm:inline text-zinc-500 text-xs">Live Control Tower</span></button>
+    <button type="button" role="tab" data-tab="simulator" class="tab-btn -mb-px border-b-2 px-3 py-2 text-sm">雙手機模擬器 <span class="hidden sm:inline text-zinc-500 text-xs">Web Simulator</span></button>
+  </nav>
+</header>
+
+<main>
+  <!-- ============ View 1: Control Tower ============ -->
+  <section id="view-tower" class="grid gap-4 p-4 lg:grid-cols-12" role="tabpanel">
+    <section class="lg:col-span-3 flex flex-col rounded-xl border border-zinc-800 bg-zinc-900/40 min-w-0 lg:h-[calc(100vh-118px)]">
+      <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+        <h2 class="text-sm font-semibold text-zinc-200">組織名冊 <span class="text-zinc-500 font-normal text-xs">Org Roster</span></h2>
+        <span id="roster-count" class="mono text-xs text-zinc-500"></span>
+      </div>
+      <div class="flex gap-3 border-b border-zinc-800/70 px-4 py-1.5 text-[11px] text-zinc-500">
+        <span class="flex items-center gap-1"><span class="h-2 w-2 rounded-sm bg-zinc-600"></span>ReadOnly</span>
+        <span class="flex items-center gap-1"><span class="h-2 w-2 rounded-sm bg-amber-500/70"></span>WriteRequiresApproval（需核准）</span>
+      </div>
+      <div id="roster" class="thin-scroll flex-1 overflow-y-auto p-3 space-y-2.5"><p class="text-xs text-zinc-500 p-2">載入中…</p></div>
+    </section>
+
+    <section class="lg:col-span-5 flex flex-col rounded-xl border border-zinc-800 bg-zinc-900/40 min-w-0 lg:h-[calc(100vh-118px)]">
+      <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+        <h2 class="text-sm font-semibold text-zinc-200">任務管線 <span class="text-zinc-500 font-normal text-xs">Live Task Pipeline</span></h2>
+        <span id="task-count" class="mono text-xs text-zinc-500"></span>
+      </div>
+      <div class="thin-scroll flex-1 overflow-y-auto p-3">
+        <div id="tasks-empty" class="rounded-lg border border-dashed border-zinc-800 p-8 text-center text-sm text-zinc-500">目前沒有任務<br><span class="text-xs">切換到「雙手機模擬器」以老闆身份下達指令即可開始。</span></div>
+        <div id="tasks" class="space-y-3"></div>
+      </div>
+    </section>
+
+    <section class="lg:col-span-4 flex flex-col rounded-xl border border-zinc-800 bg-zinc-900/40 min-w-0 lg:h-[calc(100vh-118px)]">
+      <div class="flex items-center justify-between border-b border-zinc-800 px-4 py-2.5">
+        <h2 class="text-sm font-semibold text-zinc-200">稽核軌跡 <span class="text-zinc-500 font-normal text-xs">Real-time Audit Trail</span></h2>
+        <span id="audit-visible" class="mono text-xs text-zinc-500"></span>
+      </div>
+      <div id="audit-filter" class="flex items-center justify-between gap-2 border-b border-sky-900/60 bg-sky-950/40 px-4 py-1.5 text-xs text-sky-200" hidden>
+        <span class="min-w-0 truncate">篩選任務：<span id="audit-filter-id" class="mono"></span></span>
+        <button type="button" id="audit-filter-clear" class="shrink-0 rounded px-2 py-0.5 ring-1 ring-sky-700 hover:bg-sky-900/60">✕ 清除篩選</button>
+      </div>
+      <div class="thin-scroll flex-1 overflow-y-auto">
+        <p id="audit-empty" class="p-6 text-center text-sm text-zinc-500">尚無稽核事件</p>
+        <div id="audit"></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ============ View 2: Simulator ============ -->
+  <section id="view-simulator" class="p-4" role="tabpanel" hidden>
+    <div id="sim-banner" class="mb-4 flex items-start gap-2 rounded-lg border border-amber-700/60 bg-amber-950/40 px-4 py-2.5 text-sm text-amber-200" role="alert" hidden>
+      <span aria-hidden="true">⚠</span><span>LINE Live 模式：模擬器輸入已停用，此處僅即時鏡像 LINE 對話（設定 SIMULATOR_INPUT=on 可強制開啟）</span>
+    </div>
+    <div class="grid gap-4 lg:grid-cols-12">
+      <div id="phones" class="lg:col-span-8 flex flex-wrap justify-center gap-6 min-w-0"></div>
+      <aside class="lg:col-span-4 flex flex-col gap-4 min-w-0">
+        <section class="rounded-xl border border-zinc-800 bg-zinc-900/40">
+          <h2 class="border-b border-zinc-800 px-4 py-2.5 text-sm font-semibold text-zinc-200">任務狀態 <span class="text-zinc-500 font-normal text-xs">Tasks</span></h2>
+          <div id="sim-tasks" class="thin-scroll max-h-64 overflow-y-auto divide-y divide-zinc-800/70"></div>
+        </section>
+        <section class="rounded-xl border border-zinc-800 bg-zinc-900/40">
+          <h2 class="border-b border-zinc-800 px-4 py-2.5 text-sm font-semibold text-zinc-200">即時稽核 <span class="text-zinc-500 font-normal text-xs">最新 12 筆</span></h2>
+          <div id="sim-audit" class="divide-y divide-zinc-800/70"></div>
+        </section>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<div id="toasts" class="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[min(380px,calc(100vw-2rem))] flex-col gap-2" aria-live="assertive"></div>
+
+<script>
+'use strict';
+(function () {
+  // ---------------------------------------------------------------- helpers
+  const $ = (id) => document.getElementById(id);
+  const own = (o, k) => typeof k === 'string' && Object.prototype.hasOwnProperty.call(o, k);
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    if (props) for (const k of Object.keys(props)) {
+      const v = props[k];
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = String(v);
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+    for (const c of kids.flat(Infinity)) {
+      if (c == null || c === false) continue;
+      el.append(c instanceof Node ? c : String(c));
+    }
+    return el;
+  }
+  const str = (v) => (v == null ? '' : String(v));
+  const shortId = (id) => { const s = str(id); return s.length > 8 ? s.slice(0, 8) : s; };
+  const pad = (n) => String(n).padStart(2, '0');
+  function parseTs(ts) { const t = Date.parse(str(ts)); return isFinite(t) ? new Date(t) : null; }
+  function hms(ts) { const d = parseTs(ts); return d ? `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : '--:--:--'; }
+  function hm(ts) { const d = parseTs(ts); return d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : ''; }
+  function absTime(ts) { const d = parseTs(ts); return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hms(ts)}` : str(ts); }
+  function relTime(ts) {
+    const d = parseTs(ts); if (!d) return '';
+    const s = (Date.now() - d.getTime()) / 1000;
+    if (s < 5) return '剛剛';
+    if (s < 60) return `${Math.floor(s)} 秒前`;
+    if (s < 3600) return `${Math.floor(s / 60)} 分鐘前`;
+    if (s < 86400) return `${Math.floor(s / 3600)} 小時前`;
+    return `${Math.floor(s / 86400)} 天前`;
+  }
+  const relSpan = (ts, cls) => h('span', { class: cls || '', dataset: { rel: str(ts) }, title: absTime(ts), text: relTime(ts) });
+  function prettyJson(v) {
+    if (typeof v === 'string') { try { return JSON.stringify(JSON.parse(v), null, 2); } catch (_) { return v; } }
+    try { return JSON.stringify(v, null, 2); } catch (_) { return String(v); }
+  }
+  function jsonDetails(key, label, value, extraCls) {
+    return h('details', { class: 'mt-1 ' + (extraCls || ''), dataset: { k: key } },
+      h('summary', { class: 'inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200' }, h('span', { class: 'caret', text: '▸' }), label),
+      h('pre', { class: 'json mono mt-1 max-h-72 overflow-auto thin-scroll rounded-md bg-black/50 p-2 text-[11px] leading-relaxed text-zinc-300 ring-1 ring-zinc-800', text: prettyJson(value) }));
+  }
+  function toast(msg, kind) {
+    const tone = kind === 'ok' ? 'border-emerald-700 bg-emerald-950/90 text-emerald-100' : 'border-red-700 bg-red-950/90 text-red-100';
+    const el = h('div', { class: `pointer-events-auto rounded-lg border px-3 py-2 text-sm shadow-xl transition-opacity duration-300 ${tone}`, role: 'status' }, str(msg));
+    $('toasts').append(el);
+    setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 350); }, 5000);
+  }
+  async function api(path, opts) {
+    const res = await fetch(path, Object.assign({ cache: 'no-store', headers: { Accept: 'application/json' } }, opts || {}));
+    const txt = await res.text();
+    let body = null;
+    if (txt) { try { body = JSON.parse(txt); } catch (_) { body = null; } }
+    if (!res.ok) {
+      const m = body && body.error && body.error.message ? String(body.error.message) : `HTTP ${res.status}`;
+      throw new Error(m);
+    }
+    return body;
+  }
+  const postJson = (path, obj) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(obj) });
+  const asArr = (v) => (Array.isArray(v) ? v : []);
+
+  // ------------------------------------------------------------------ state
+  const S = {
+    meta: null, tools: {}, toolList: [], org: [], orgById: {}, orgSig: '', tasks: [], tasksById: {},
+    audit: [], msgs: [], filterTask: null, staffPersona: 'emp_ming', failures: new Set(), sigs: {}, lastOk: null,
+  };
+  const nameOf = (id) => { const s = str(id); if (!s) return '—'; const e = S.orgById[s]; return e && e.name ? str(e.name) : s; };
+  const inputEnabled = () => !S.meta || S.meta.simulator_input_enabled !== false;
+
+  // --------------------------------------------------------------- polling
+  const pollers = {};
+  function makePoller(name, urlFn, ms, onData) {
+    const p = { busy: false };
+    p.run = async () => {
+      if (p.busy) return;
+      p.busy = true;
+      let data;
+      try { data = await api(urlFn()); S.failures.delete(name); S.lastOk = new Date(); }
+      catch (e) { S.failures.add(name); p.busy = false; updateConn(); return; }
+      try { onData(data); } catch (e) { console.error(`[render:${name}]`, e); }
+      p.busy = false; updateConn();
+    };
+    pollers[name] = p;
+    if (ms) setInterval(() => { p.run().catch(() => {}); }, ms);
+    p.run().catch(() => {});
+    return p;
+  }
+  const pollNow = (...names) => names.forEach((n) => pollers[n] && pollers[n].run().catch(() => {}));
+  function updateConn() {
+    const ok = S.failures.size === 0 && S.lastOk;
+    $('conn-dot').className = 'h-2 w-2 rounded-full ' + (ok ? 'bg-emerald-400 pulse-ring' : 'bg-red-500');
+    $('conn-text').textContent = ok ? '即時連線' : (S.lastOk ? '連線中斷 · 重試中' : '連線中…');
+    $('conn').className = 'flex items-center gap-1.5 rounded-md px-2 py-1 ring-1 ' + (ok ? 'ring-zinc-800 text-zinc-300' : 'ring-red-800 bg-red-950/50 text-red-200');
+    $('conn').title = S.lastOk ? `最後成功更新：${hms(S.lastOk.toISOString())}` + (S.failures.size ? `；失敗端點：${[...S.failures].join(', ')}` : '') : '';
+  }
+
+  // ------------------------------------------------------------- keyed diff
+  function syncList(container, items, keyFn, sigFn, buildFn, cache, onNew) {
+    const seen = new Set();
+    let i = 0;
+    for (const it of items) {
+      const k = keyFn(it);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const sig = sigFn(it);
+      let ent = cache.get(k);
+      if (!ent) { ent = { sig, el: buildFn(it) }; cache.set(k, ent); if (onNew) onNew(ent.el); }
+      else if (ent.sig !== sig) {
+        const el = buildFn(it);
+        const open = new Set([...ent.el.querySelectorAll('details[open][data-k]')].map((d) => d.dataset.k));
+        if (ent.el.matches('details[open][data-k]')) open.add(ent.el.dataset.k);
+        [el, ...el.querySelectorAll('details[data-k]')].forEach((d) => { if (d.dataset && open.has(d.dataset.k)) d.open = true; });
+        if (ent.el.parentNode) ent.el.replaceWith(el);
+        ent.el = el; ent.sig = sig;
+      }
+      const at = container.children[i];
+      if (at !== ent.el) container.insertBefore(ent.el, at || null);
+      i++;
+    }
+    for (const [k, ent] of cache) if (!seen.has(k)) { ent.el.remove(); cache.delete(k); }
+  }
+
+  // ------------------------------------------------------------------ header
+  function renderMeta() {
+    const m = S.meta || {};
+    const mode = $('pill-mode');
+    const live = m.mode === 'line';
+    mode.textContent = live ? 'LINE Live' : 'Simulator Mode';
+    mode.className = 'rounded-full px-2.5 py-0.5 ring-1 ' + (live ? 'bg-emerald-950/60 text-emerald-300 ring-emerald-800' : 'bg-sky-950/60 text-sky-300 ring-sky-800');
+    const llm = $('pill-llm');
+    const llmLive = m.llm_mode === 'live';
+    llm.textContent = llmLive ? 'LLM: live' : 'LLM: offline demo';
+    llm.className = 'rounded-full px-2.5 py-0.5 ring-1 ' + (llmLive ? 'bg-emerald-950/60 text-emerald-300 ring-emerald-800' : 'bg-amber-950/70 text-amber-300 ring-amber-700');
+    llm.title = llmLive ? 'LLM 即時推論中' : '未設定 LLM_API_KEY：Agent 回應為離線腳本（scripted），僅供示範';
+    const models = m.models && typeof m.models === 'object' ? m.models : {};
+    $('models').replaceChildren(...[['Supervisor', models.supervisor], ['Staff', models.staff], ['STT', models.stt]]
+      .filter((x) => x[1]).map(([k, v]) => h('span', { class: 'rounded-md bg-zinc-900 px-2 py-0.5 ring-1 ring-zinc-800 text-zinc-400' }, k + ' ', h('span', { class: 'mono text-zinc-200', text: str(v) }))));
+    $('version').textContent = m.version ? 'v' + str(m.version) : '';
+    const en = inputEnabled();
+    $('sim-banner').hidden = en;
+    document.querySelectorAll('[data-sim-input]').forEach((el) => { el.disabled = !en; });
+    refreshCards();
+  }
+  function renderCounters() {
+    $('cnt-await').textContent = String(S.tasks.filter((t) => t && t.status === 'AwaitingApproval').length);
+    $('cnt-audit').textContent = String(S.audit.length);
+  }
+
+  // ------------------------------------------------------------------ roster
+  const ROLE_ORDER = { Executive: 0, Manager: 1, Staff: 2 };
+  const ROLE_CLS = { Executive: 'bg-sky-500/15 text-sky-300 ring-sky-500/40', Manager: 'bg-indigo-500/10 text-indigo-300 ring-indigo-500/30', Staff: 'bg-zinc-800 text-zinc-300 ring-zinc-700' };
+  const LOCK = () => { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', '10'); s.setAttribute('height', '10'); s.setAttribute('fill', 'currentColor'); s.setAttribute('aria-hidden', 'true'); const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', 'M6 10V8a6 6 0 1 1 12 0v2h1a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V11a1 1 0 0 1 1-1zm2 0h8V8a4 4 0 1 0-8 0z'); s.append(p); return s; };
+  function toolChip(name, small) {
+    const t = S.tools[str(name)];
+    const write = t && t.risk_level === 'WriteRequiresApproval';
+    const cls = write ? 'bg-amber-500/10 text-amber-200 ring-amber-600/50' : t ? 'bg-zinc-800/80 text-zinc-300 ring-zinc-700' : 'bg-transparent text-zinc-400 ring-zinc-700 border-dashed';
+    const title = t ? `${str(name)} · ${str(t.risk_level)}${t.description ? '\n' + str(t.description) : ''}` : `${str(name)}（未在 /api/tools 中）`;
+    return h('span', { class: `inline-flex items-center gap-1 rounded px-1.5 py-0.5 ring-1 mono ${small ? 'text-[10px]' : 'text-[11px]'} ${cls}`, title },
+      write ? LOCK() : null, str(name), write ? h('span', { class: 'font-sans text-[10px] text-amber-400/90', text: '需核准' }) : null);
+  }
+  function renderRoster() {
+    const sig = JSON.stringify([S.org, S.toolList.map((t) => [t && t.name, t && t.risk_level, t && t.description])]);
+    if (sig === S.sigs.roster) return;
+    S.sigs.roster = sig;
+    const list = [...S.org].sort((a, b) => (ROLE_ORDER[a.role] ?? 9) - (ROLE_ORDER[b.role] ?? 9));
+    $('roster-count').textContent = `${list.length} 人`;
+    if (!list.length) { $('roster').replaceChildren(h('p', { class: 'p-2 text-xs text-zinc-500', text: '尚無員工資料' })); return; }
+    $('roster').replaceChildren(...list.map((e) => {
+      const tools = asArr(e.allowed_tools);
+      return h('div', { class: 'rounded-lg border border-zinc-800 bg-zinc-950/60 p-3' },
+        h('div', { class: 'flex items-center justify-between gap-2' },
+          h('div', { class: 'flex min-w-0 items-center gap-2' },
+            h('span', { class: 'flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-xs font-semibold text-zinc-200', text: str(e.name).slice(0, 1) || '?' }),
+            h('div', { class: 'min-w-0' },
+              h('div', { class: 'truncate text-sm font-medium text-zinc-100', text: str(e.name) || str(e.employee_id) }),
+              h('div', { class: 'truncate text-[11px] text-zinc-500' }, str(e.department) || '—', e.manager_id ? ` · 主管 ${nameOf(e.manager_id)}` : ''))),
+          h('span', { class: `shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ${ROLE_CLS[e.role] || ROLE_CLS.Staff}`, text: str(e.role) || '—' })),
+        h('div', { class: 'mt-1.5 flex flex-wrap gap-x-3 text-[10px] text-zinc-500' },
+          h('span', null, 'id ', h('span', { class: 'mono text-zinc-400', text: str(e.employee_id) })),
+          h('span', null, 'LINE ', h('span', { class: 'mono text-zinc-400', text: str(e.line_user_id) || '—' }))),
+        h('div', { class: 'mt-2 flex flex-wrap gap-1' }, tools.length ? tools.map((t) => toolChip(t)) : h('span', { class: 'text-xs text-zinc-600', text: '—' })));
+    }));
+  }
+
+  // ------------------------------------------------------------------- tasks
+  const STEPS = ['Dispatched', 'PrepRunning', 'AwaitingApproval', 'Approved', 'Completed'];
+  const STEP_ZH = { Dispatched: '已派發', PrepRunning: '準備中', AwaitingApproval: '待核准', Approved: '已核准', Completed: '已完成', Rejected: '已駁回', Failed: '失敗' };
+  const STATUS_CLS = {
+    Dispatched: 'bg-zinc-800 text-zinc-200 ring-zinc-600', PrepRunning: 'bg-sky-500/10 text-sky-300 ring-sky-600/50',
+    AwaitingApproval: 'bg-sky-500/20 text-sky-200 ring-sky-400/70', Approved: 'bg-emerald-500/10 text-emerald-300 ring-emerald-700/60',
+    Completed: 'bg-emerald-500/20 text-emerald-200 ring-emerald-500/60', Rejected: 'bg-amber-500/15 text-amber-200 ring-amber-600/60',
+    Failed: 'bg-red-500/15 text-red-200 ring-red-600/70',
+  };
+  const statusBadge = (s) => h('span', { class: `inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold mono ring-1 ${STATUS_CLS[s] || 'bg-zinc-800 text-zinc-300 ring-zinc-700'}`, title: STEP_ZH[s] || '', text: str(s) || '—' });
+  const spaced = (s) => str(s).replace(/([a-z])([A-Z])/g, '$1 $2');
+  function stepper(t) {
+    const st = str(t.status), idx = STEPS.indexOf(st);
+    const nodes = [];
+    if (idx >= 0) STEPS.forEach((s, i) => nodes.push({ label: s, state: i < idx || st === 'Completed' ? 'done' : i === idx ? 'current' : 'todo' }));
+    else {
+      const reached = st === 'Rejected' ? 2 : asArr(t.execution_results).length ? 3 : asArr(t.proposed_actions).length ? 2 : t.prep_findings ? 1 : 0;
+      for (let i = 0; i <= reached; i++) nodes.push({ label: STEPS[i], state: 'done' });
+      nodes.push({ label: st || 'Unknown', state: st === 'Rejected' ? 'rejected' : st === 'Failed' ? 'failed' : 'unknown' });
+    }
+    const DOT = {
+      done: ['bg-emerald-500 text-zinc-950 ring-emerald-400', '✓', 'text-zinc-400'],
+      current: ['bg-sky-500 text-zinc-950 ring-sky-300 pulse-ring', '●', 'text-sky-200 font-semibold'],
+      todo: ['bg-zinc-900 text-zinc-600 ring-zinc-700', '', 'text-zinc-600'],
+      rejected: ['bg-amber-500 text-zinc-950 ring-amber-300', '✕', 'text-amber-300 font-semibold'],
+      failed: ['bg-red-600 text-white ring-red-400', '!', 'text-red-300 font-semibold'],
+      unknown: ['bg-zinc-600 text-white ring-zinc-400', '?', 'text-zinc-300'],
+    };
+    return h('ol', { class: 'mt-3 flex items-start', 'aria-label': '任務進度' }, nodes.map((n, i) => {
+      const [dot, glyph, lab] = DOT[n.state];
+      const prevDone = i > 0 && nodes[i - 1].state === 'done' && n.state !== 'todo';
+      return h('li', { class: 'relative flex min-w-0 flex-1 flex-col items-center', title: `${n.label} ${STEP_ZH[n.label] || ''}` },
+        i > 0 ? h('span', { class: `absolute right-1/2 top-[9px] h-0.5 w-full ${prevDone ? (n.state === 'failed' ? 'bg-red-600/70' : n.state === 'rejected' ? 'bg-amber-500/70' : 'bg-emerald-600/70') : 'bg-zinc-800'}` }) : null,
+        h('span', { class: `relative z-10 flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-bold ring-2 ${dot}`, text: glyph }),
+        h('span', { class: `mt-1 px-0.5 text-center text-[10px] leading-tight ${lab}`, text: spaced(n.label) }));
+    }));
+  }
+  const sectionLabel = (txt) => h('div', { class: 'mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500', text: txt });
+  function buildTask(t) {
+    const id = str(t.task_id);
+    const sel = S.filterTask === id;
+    const terminal = t.status === 'Completed' || t.status === 'Rejected' || t.status === 'Failed';
+    const border = t.status === 'Failed' ? 'border-red-900/80' : t.status === 'Rejected' ? 'border-amber-900/70' : t.status === 'AwaitingApproval' ? 'border-sky-800/80' : 'border-zinc-800';
+    const card = h('article', { class: `task-card cursor-pointer rounded-lg border ${border} bg-zinc-950/70 p-3.5 transition hover:border-zinc-600 ${sel ? 'ring-2 ring-sky-500/70' : ''} ${terminal ? '' : 'shadow-[0_0_0_1px_rgba(56,189,248,0.05)]'}`, dataset: { id } });
+    card.addEventListener('click', (e) => { if (e.target.closest('details,button,a,pre')) return; setFilter(S.filterTask === id ? null : id); });
+    const findings = str(t.prep_findings).split('\n').map((l) => l.trim().replace(/^[•\-*]\s*/, '')).filter(Boolean);
+    const props = asArr(t.proposed_actions), results = asArr(t.execution_results);
+    card.append(
+      h('div', { class: 'flex flex-wrap items-center gap-2' },
+        statusBadge(t.status),
+        h('span', { class: 'mono rounded bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-400 ring-1 ring-zinc-800', title: id, text: '#' + shortId(id) }),
+        h('span', { class: 'ml-auto flex items-center gap-2 text-[11px] text-zinc-500' },
+          relSpan(t.updated_at || t.created_at, 'text-zinc-400'),
+          h('span', { class: 'mono hidden sm:inline', title: `建立 ${absTime(t.created_at)}\n更新 ${absTime(t.updated_at)}`, text: absTime(t.created_at) }),
+          h('button', { type: 'button', class: `rounded px-1.5 py-0.5 ring-1 ${sel ? 'bg-sky-900/60 text-sky-200 ring-sky-700' : 'text-zinc-400 ring-zinc-700 hover:text-zinc-200'}`, title: '以此任務篩選稽核軌跡', 'aria-pressed': sel ? 'true' : 'false', onclick: () => setFilter(sel ? null : id) }, sel ? '篩選中' : '稽核'))),
+      h('div', { class: 'mt-2 flex flex-wrap items-center gap-1.5 text-xs text-zinc-400' },
+        h('span', { class: 'font-medium text-zinc-200', text: nameOf(t.requester_id) }), h('span', { class: 'text-sky-400', 'aria-label': '指派給', text: '→' }),
+        h('span', { class: 'font-medium text-zinc-200', text: nameOf(t.assignee_id) })),
+      h('p', { class: 'mt-1 text-[15px] font-medium leading-snug text-zinc-50', text: str(t.objective) || '（無目標描述）' }),
+      stepper(t));
+    if (findings.length) card.append(h('div', { class: 'mt-3' }, sectionLabel('準備發現 Prep Findings'),
+      h('ul', { class: 'space-y-0.5 text-[13px] text-zinc-300' }, findings.map((f) => h('li', { class: 'flex gap-2' }, h('span', { class: 'text-sky-500', text: '•' }), h('span', { class: 'min-w-0 break-words', text: f }))))));
+    if (props.length) card.append(h('div', { class: 'mt-3' }, sectionLabel('擬議動作 Proposed Actions'),
+      h('div', { class: 'space-y-1.5' }, props.map((a, i) => h('div', { class: 'rounded-md bg-zinc-900/80 px-2.5 py-2 ring-1 ring-zinc-800' },
+        h('div', { class: 'flex flex-wrap items-center gap-2' }, toolChip(a && a.tool_name, true), h('span', { class: 'min-w-0 text-[13px] text-zinc-200', text: str(a && a.human_summary) })),
+        jsonDetails(`${id}:arg:${str(a && a.action_id) || i}`, '參數 arguments', a ? a.arguments : null))))));
+    if (results.length) card.append(h('div', { class: 'mt-3' }, sectionLabel('執行結果 Execution Results'),
+      h('div', { class: 'space-y-1.5' }, results.map((r, i) => {
+        const ok = r && r.status === 'success';
+        return h('div', { class: `rounded-md px-2.5 py-2 ring-1 ${ok ? 'bg-emerald-950/30 ring-emerald-900/70' : 'bg-red-950/40 ring-red-900/80'}` },
+          h('div', { class: 'flex flex-wrap items-center gap-2' },
+            h('span', { class: `mono text-[10px] font-bold ${ok ? 'text-emerald-300' : 'text-red-300'}`, text: ok ? '✓ success' : '✕ ' + (str(r && r.status) || 'error') }),
+            r && r.tool_name ? toolChip(r.tool_name, true) : null,
+            h('span', { class: 'min-w-0 text-[13px] text-zinc-200', text: str(r && r.human_summary) })),
+          r && r.error ? h('div', { class: 'mt-1 text-xs text-red-300 break-words', text: str(r.error) }) : null,
+          r && r.result != null ? jsonDetails(`${id}:res:${str(r.action_id) || i}`, '結果 result', r.result) : null);
+      }))));
+    if (t.final_report) card.append(h('div', { class: 'mt-3' }, sectionLabel('結案回報 Final Report'),
+      h('div', { class: 'whitespace-pre-wrap break-words rounded-md border-l-2 border-emerald-600 bg-zinc-900/70 px-3 py-2 text-[13px] text-zinc-200', text: str(t.final_report) })));
+    return card;
+  }
+  const taskCache = new Map();
+  function renderTasks() {
+    const sig = JSON.stringify(S.tasks) + '|' + S.filterTask + '|' + S.orgSig + '|' + S.sigs.roster;
+    if (sig === S.sigs.tasks) return;
+    S.sigs.tasks = sig;
+    const tasks = S.tasks.filter((t) => t && t.task_id);
+    $('tasks-empty').hidden = tasks.length > 0;
+    $('task-count').textContent = tasks.length ? `${tasks.length} 筆` : '';
+    syncList($('tasks'), tasks, (t) => str(t.task_id), (t) => JSON.stringify(t) + (S.filterTask === str(t.task_id)) + S.orgSig, buildTask, taskCache);
+  }
+
+  // ------------------------------------------------------------------- audit
+  function auditTone(a) {
+    const t = str(a.action_type), s = str(a.status);
+    if (t === 'PERMISSION_DENIED' || t === 'BLOCKED_UNAPPROVED_WRITE' || s === 'DENIED' || s === 'BLOCKED') return 'deny';
+    if (s === 'ERROR' || t === 'TASK_FAILED' || t === 'DISPATCH_FAILED') return 'error';
+    if (t === 'HITL_APPROVED') return 'ok';
+    if (t === 'HITL_REJECTED') return 'warn';
+    if (t === 'TOOL_CALL') return 'tool';
+    if (t === 'TASK_DISPATCHED' || t === 'AGENT_HANDOFF') return 'handoff';
+    return 'neutral';
+  }
+  const TONE = {
+    deny: ['bg-red-500/20 text-red-200 ring-red-500/60', 'border-l-2 border-red-500 bg-red-950/35'],
+    error: ['bg-red-500/15 text-red-300 ring-red-600/50', 'border-l-2 border-red-700 bg-red-950/20'],
+    ok: ['bg-emerald-500/15 text-emerald-300 ring-emerald-600/50', 'border-l-2 border-emerald-600'],
+    warn: ['bg-amber-500/15 text-amber-300 ring-amber-600/50', 'border-l-2 border-amber-600'],
+    tool: ['bg-blue-500/15 text-blue-300 ring-blue-600/50', 'border-l-2 border-transparent'],
+    handoff: ['bg-violet-500/15 text-violet-300 ring-violet-600/50', 'border-l-2 border-violet-700'],
+    neutral: ['bg-zinc-800 text-zinc-300 ring-zinc-700', 'border-l-2 border-transparent'],
+  };
+  const STATUS_TXT = { SUCCESS: 'text-emerald-400', INFO: 'text-zinc-400', DENIED: 'text-red-400 font-bold', BLOCKED: 'text-red-400 font-bold', ERROR: 'text-red-400 font-bold' };
+  const auditBadge = (a, tone) => h('span', { class: `mono rounded px-1.5 py-px text-[10px] font-semibold ring-1 ${TONE[tone][0]}`, text: str(a.action_type) || 'UNKNOWN' });
+  function buildAudit(a) {
+    const tone = auditTone(a);
+    const tid = str(a.task_id);
+    const el = h('details', { class: `audit-row border-b border-zinc-800/70 ${TONE[tone][1]}`, dataset: { k: 'a:' + str(a.id), task: tid } },
+      h('summary', { class: 'block px-3 py-1.5 hover:bg-zinc-800/40' },
+        h('div', { class: 'flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs' },
+          h('span', { class: 'caret text-[10px] text-zinc-600', text: '▸' }),
+          h('span', { class: 'mono text-zinc-500', title: absTime(a.timestamp), text: hms(a.timestamp) }),
+          auditBadge(a, tone),
+          h('span', { class: `mono text-[10px] ${STATUS_TXT[a.status] || 'text-zinc-400'}`, text: str(a.status) }),
+          tid ? h('span', { class: 'mono ml-auto text-[10px] text-zinc-500', title: tid, text: '#' + shortId(tid) }) : null),
+        h('div', { class: 'mt-0.5 flex flex-wrap items-center gap-x-2 pl-4 text-[11px] text-zinc-400' },
+          h('span', { class: 'text-zinc-300', text: str(a.agent_name) || '—' }),
+          h('span', { class: 'text-zinc-600', text: '·' }),
+          h('span', { title: `${str(a.actor_id)} → ${str(a.on_behalf_of_id)}` }, nameOf(a.actor_id), a.on_behalf_of_id ? h('span', { class: 'text-zinc-600', text: ' → ' }) : null, a.on_behalf_of_id ? nameOf(a.on_behalf_of_id) : null),
+          a.tool_name ? h('span', { class: 'mono rounded bg-zinc-800/80 px-1 text-[10px] text-zinc-300', text: str(a.tool_name) }) : null)),
+      h('pre', { class: 'json mono mx-3 mb-2 max-h-80 overflow-auto thin-scroll rounded-md bg-black/50 p-2 text-[11px] leading-relaxed text-zinc-300 ring-1 ring-zinc-800', text: a.detail_json == null ? '(no detail)' : prettyJson(a.detail_json) }));
+    return el;
+  }
+  const auditCache = new Map();
+  let auditPrimed = false;
+  function renderAudit() {
+    const items = S.audit.filter((a) => a && a.id != null);
+    const sig = items.length + ':' + (items[0] && items[0].id) + ':' + (items[items.length - 1] && items[items.length - 1].id) + ':' + S.orgSig;
+    if (sig !== S.sigs.audit) {
+      S.sigs.audit = sig;
+      syncList($('audit'), items, (a) => str(a.id), () => S.orgSig, buildAudit, auditCache, auditPrimed ? (el) => el.classList.add('row-new') : null);
+      auditPrimed = true;
+    }
+    applyFilter();
+    renderSimSide();
+  }
+  function applyFilter() {
+    const f = S.filterTask;
+    let vis = 0;
+    for (const { el } of auditCache.values()) { const show = !f || el.dataset.task === f; el.hidden = !show; if (show) vis++; }
+    $('audit-filter').hidden = !f;
+    $('audit-filter-id').textContent = f || '';
+    $('audit-empty').hidden = vis > 0;
+    $('audit-empty').textContent = f ? '此任務在最近載入的事件中沒有稽核紀錄' : '尚無稽核事件';
+    $('audit-visible').textContent = f ? `${vis} / ${auditCache.size}` : `${auditCache.size}`;
+  }
+  function setFilter(id) { S.filterTask = id; renderTasks(); applyFilter(); }
+  $('audit-filter-clear').addEventListener('click', () => setFilter(null));
+
+  // --------------------------------------------------------- simulator side
+  function renderSimSide() {
+    const tasks = S.tasks.filter((t) => t && t.task_id).slice(0, 20);
+    const tsig = JSON.stringify(tasks.map((t) => [t.task_id, t.status, t.objective, t.assignee_id])) + S.orgSig;
+    if (tsig !== S.sigs.simTasks) {
+      S.sigs.simTasks = tsig;
+      $('sim-tasks').replaceChildren(...(tasks.length ? tasks.map((t) => h('div', { class: 'flex items-center gap-2 px-4 py-2' },
+        h('div', { class: 'min-w-0 flex-1' },
+          h('div', { class: 'truncate text-[13px] text-zinc-200', title: str(t.objective), text: str(t.objective) }),
+          h('div', { class: 'text-[11px] text-zinc-500' }, h('span', { class: 'mono', title: str(t.task_id), text: '#' + shortId(t.task_id) }), ` · ${nameOf(t.requester_id)} → ${nameOf(t.assignee_id)}`)),
+        statusBadge(t.status))) : [h('p', { class: 'px-4 py-4 text-xs text-zinc-500', text: '尚無任務' })]));
+    }
+    const ev = S.audit.filter((a) => a && a.id != null).slice(0, 12);
+    const asig = ev.map((a) => a.id).join(',') + S.orgSig;
+    if (asig !== S.sigs.simAudit) {
+      S.sigs.simAudit = asig;
+      $('sim-audit').replaceChildren(...(ev.length ? ev.map((a) => {
+        const tone = auditTone(a);
+        return h('div', { class: `flex flex-wrap items-center gap-x-2 gap-y-0.5 px-3 py-1.5 text-[11px] ${TONE[tone][1]}` },
+          h('span', { class: 'mono text-zinc-500', text: hms(a.timestamp) }), auditBadge(a, tone),
+          h('span', { class: `mono text-[10px] ${STATUS_TXT[a.status] || 'text-zinc-400'}`, text: str(a.status) }),
+          h('span', { class: 'min-w-0 truncate text-zinc-400' }, `${str(a.agent_name)} · ${nameOf(a.actor_id)}`, a.tool_name ? h('span', { class: 'mono text-zinc-300', text: ' ' + str(a.tool_name) }) : null));
+      }) : [h('p', { class: 'px-4 py-4 text-xs text-zinc-500', text: '尚無稽核事件' })]));
+    }
+  }
+
+  // ------------------------------------------------------------ flex render
+  const SP = { none: 0, xs: 2, sm: 4, md: 8, lg: 12, xl: 16, xxl: 20 };
+  const FS = { xxs: 10, xs: 11, sm: 12.5, md: 14, lg: 16, xl: 19, xxl: 23 };
+  const BW = { nano: 140, micro: 180, deca: 220, hecto: 250, kilo: 270, mega: 300, giga: 340 };
+  const HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+  const PX = /^\d{1,3}(?:\.\d{1,2})?px$/;
+  const col = (v) => (typeof v === 'string' && HEX.test(v) ? v : null);
+  const len = (v) => (typeof v !== 'string' ? null : own(SP, v) ? SP[v] + 'px' : PX.test(v) ? v : null);
+  function fxFlex(el, c, pl) {
+    const f = c && c.flex;
+    if (typeof f === 'number' && isFinite(f) && f >= 0) el.style.flex = f === 0 ? '0 0 auto' : `${Math.min(f, 99)} 1 0%`;
+    else if (pl === 'horizontal' || pl === 'baseline') el.style.flex = '1 1 0%';
+    el.style.minWidth = '0';
+  }
+  function fxNode(c, pl, ctx) {
+    if (!c || typeof c !== 'object') return null;
+    switch (c.type) {
+      case 'box': return fxBox(c, pl, ctx);
+      case 'text': return fxText(c, pl);
+      case 'separator': return fxSep(c, pl);
+      case 'button': return fxButton(c, pl, ctx);
+      case 'filler': { const d = document.createElement('div'); fxFlex(d, c, pl); if (!d.style.flex) d.style.flex = '1 1 0%'; return d; }
+      default: return null;
+    }
+  }
+  function fxBox(c, pl, ctx) {
+    const layout = ['vertical', 'horizontal', 'baseline'].includes(c.layout) ? c.layout : 'vertical';
+    const el = document.createElement('div');
+    el.style.display = 'flex';
+    el.style.flexDirection = layout === 'vertical' ? 'column' : 'row';
+    if (layout === 'baseline') el.style.alignItems = 'baseline';
+    const p = len(c.paddingAll); if (p) el.style.padding = p;
+    [['paddingTop', 'paddingTop'], ['paddingBottom', 'paddingBottom'], ['paddingStart', 'paddingLeft'], ['paddingEnd', 'paddingRight']].forEach(([k, css]) => { const v = len(c[k]); if (v) el.style[css] = v; });
+    const bg = col(c.backgroundColor); if (bg) el.style.backgroundColor = bg;
+    const r = len(c.cornerRadius); if (r) { el.style.borderRadius = r; el.style.overflow = 'hidden'; }
+    const bc = col(c.borderColor), bw = len(c.borderWidth);
+    if (bc || bw) el.style.border = `${bw || '1px'} solid ${bc || '#d1d5db'}`;
+    if (c.justifyContent && ['flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly'].includes(c.justifyContent)) el.style.justifyContent = c.justifyContent;
+    if (c.alignItems && ['flex-start', 'center', 'flex-end'].includes(c.alignItems)) el.style.alignItems = c.alignItems;
+    const sp = len(c.spacing);
+    let n = 0;
+    for (const ch of asArr(c.contents)) {
+      let node = null;
+      try { node = fxNode(ch, layout, ctx); } catch (_) { node = null; }
+      if (!node) continue;
+      const m = len(ch.margin) || (n > 0 ? sp : null);
+      if (m) node.style[layout === 'vertical' ? 'marginTop' : 'marginLeft'] = m;
+      el.append(node); n++;
+    }
+    fxFlex(el, c, pl);
+    return el;
+  }
+  function fxText(c, pl) {
+    const el = document.createElement('div');
+    el.textContent = str(c.text);
+    el.style.fontSize = (own(FS, c.size) ? FS[c.size] : FS.md) + 'px';
+    el.style.lineHeight = '1.45';
+    if (c.weight === 'bold') el.style.fontWeight = '700';
+    el.style.color = col(c.color) || '#111111';
+    if (c.wrap === true) { el.style.whiteSpace = 'pre-wrap'; el.style.overflowWrap = 'anywhere'; }
+    else { el.style.whiteSpace = 'nowrap'; el.style.overflow = 'hidden'; el.style.textOverflow = 'ellipsis'; }
+    if (c.align === 'center') el.style.textAlign = 'center'; else if (c.align === 'end') el.style.textAlign = 'right';
+    if (c.style === 'italic') el.style.fontStyle = 'italic';
+    if (c.decoration === 'line-through' || c.decoration === 'underline') el.style.textDecoration = c.decoration;
+    fxFlex(el, c, pl);
+    return el;
+  }
+  function fxSep(c, pl) {
+    const el = document.createElement('div');
+    const color = col(c.color) || '#e5e7eb';
+    if (pl === 'horizontal' || pl === 'baseline') { el.style.borderLeft = `1px solid ${color}`; el.style.alignSelf = 'stretch'; }
+    else el.style.borderTop = `1px solid ${color}`;
+    el.style.flex = '0 0 auto';
+    return el;
+  }
+  function fxButton(c, pl, ctx) {
+    const a = c.action && typeof c.action === 'object' ? c.action : {};
+    const style = ['primary', 'secondary', 'link'].includes(c.style) ? c.style : 'link';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'fx-btn';
+    b.textContent = str(a.label) || '(button)';
+    Object.assign(b.style, { width: '100%', height: c.height === 'sm' ? '36px' : '44px', borderRadius: '8px', padding: '0 10px', fontSize: '14px', fontWeight: style === 'link' ? '500' : '600', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' });
+    if (style === 'primary') { b.style.background = col(c.color) || '#17C950'; b.style.color = '#ffffff'; }
+    else if (style === 'secondary') { b.style.background = col(c.color) || '#DCDFE5'; b.style.color = '#111111'; }
+    else { b.style.background = 'transparent'; b.style.color = col(c.color) || '#42659A'; }
+    if (a.type === 'postback' && typeof a.data === 'string') {
+      b.dataset.pb = a.data;
+      b.addEventListener('click', () => ctx.onPostback(a, b));
+    } else { b.disabled = true; b.title = '模擬器僅支援 postback 動作'; }
+    fxFlex(b, c, pl);
+    return b;
+  }
+  function renderBubble(bub, ctx) {
+    if (!bub || typeof bub !== 'object') throw new Error('bad flex');
+    if (bub.type === 'carousel') {
+      const row = h('div', { class: 'thin-scroll flex gap-2 overflow-x-auto pb-1' });
+      asArr(bub.contents).forEach((b) => { try { const e = renderBubble(b, ctx); e.style.flex = '0 0 auto'; e.style.width = '86%'; row.append(e); } catch (_) { /* skip */ } });
+      return row;
+    }
+    if (bub.type !== 'bubble') throw new Error('bad flex');
+    const card = document.createElement('div');
+    Object.assign(card.style, { background: '#ffffff', color: '#111111', borderRadius: '16px', overflow: 'hidden', width: '100%', maxWidth: (own(BW, bub.size) ? BW[bub.size] : BW.mega) + 'px', boxShadow: '0 1px 2px rgba(0,0,0,.25)' });
+    const styles = bub.styles && typeof bub.styles === 'object' ? bub.styles : {};
+    for (const part of ['header', 'body', 'footer']) {
+      const box = bub[part];
+      if (!box || typeof box !== 'object' || box.type !== 'box') continue;
+      const node = fxBox(box, null, ctx);
+      if (!len(box.paddingAll) && !box.paddingTop && !box.paddingStart) node.style.padding = part === 'footer' ? '10px 14px 14px' : '14px 16px';
+      const st = styles[part] && typeof styles[part] === 'object' ? styles[part] : {};
+      const bg = col(st.backgroundColor); if (bg) node.style.backgroundColor = bg;
+      if (st.separator === true) node.style.borderTop = `1px solid ${col(st.separatorColor) || '#e5e7eb'}`;
+      card.append(node);
+    }
+    return card;
+  }
+
+  // -------------------------------------------------------------- phones
+  const phones = {};
+  const bossId = () => { const e = S.org.find((x) => x && x.role === 'Executive'); return e ? str(e.employee_id) : 'emp_boss'; };
+  const personaOf = (side) => (side === 'boss' ? bossId() : S.staffPersona);
+  const SAMPLES = [
+    '請小明跟大安科技的李副總確認 Q3 報價，並約下週開會討論 SLA 條款',
+    '請美玲查一下大安科技的 Q3 報價，並整理合約範本',
+    '請小明查一下下週三下午的行程，幫我安排跟大安科技的會議',
+  ];
+  function makePhone(side) {
+    const ph = { side, cache: new Map(), renderedFor: null, lastCount: -1 };
+    ph.title = h('div', { class: 'truncate text-sm font-semibold text-zinc-100' });
+    ph.sub = h('div', { class: 'truncate text-[11px] text-zinc-400' });
+    ph.list = h('div', { class: 'thin-scroll flex-1 space-y-2.5 overflow-y-auto px-3 py-3', style: 'background:#1b1f27', role: 'log', 'aria-label': side === 'boss' ? '老闆聊天紀錄' : '下屬聊天紀錄' });
+    ph.empty = h('p', { class: 'pt-10 text-center text-xs text-zinc-500', text: '尚無訊息' });
+    ph.list.append(ph.empty);
+    ph.input = h('input', { type: 'text', class: 'min-w-0 flex-1 rounded-full bg-zinc-800 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 ring-1 ring-zinc-700 focus:outline-none focus:ring-2 focus:ring-[#06C755] disabled:opacity-50', placeholder: '輸入訊息…', 'aria-label': '訊息內容', dataset: { simInput: '1' }, maxlength: '2000' });
+    ph.send = h('button', { type: 'button', class: 'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#06C755] text-white hover:brightness-110 disabled:opacity-40 disabled:cursor-not-allowed', 'aria-label': '送出', title: '送出 (Enter)', dataset: { simInput: '1' }, text: '➤' });
+    ph.send.addEventListener('click', () => sendText(ph, ph.input.value));
+    ph.input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendText(ph, ph.input.value); } });
+    let selector = null;
+    if (side === 'staff') {
+      ph.select = h('select', { class: 'mt-1 max-w-full rounded bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-200 ring-1 ring-zinc-700', 'aria-label': '切換下屬身份' });
+      ph.select.addEventListener('change', () => { S.staffPersona = ph.select.value; renderPhones(); });
+      selector = ph.select;
+    }
+    const samples = side === 'boss' ? h('div', { class: 'space-y-1 border-t border-zinc-800 px-2.5 pt-2', style: 'background:#12151b' },
+      h('div', { class: 'text-[10px] text-zinc-500', text: '快速指令（點擊即送出）' }),
+      SAMPLES.map((s) => h('button', { type: 'button', class: 'block w-full truncate rounded-md bg-zinc-800/80 px-2 py-1 text-left text-[11px] text-zinc-200 ring-1 ring-zinc-700 hover:bg-zinc-700 disabled:opacity-40 disabled:cursor-not-allowed', title: s, dataset: { simInput: '1' }, onclick: () => sendText(ph, s) }, s))) : null;
+    ph.root = h('div', { class: 'w-[340px] max-w-full shrink-0' },
+      h('div', { class: 'mb-2 flex items-center justify-center gap-2 text-xs text-zinc-400' },
+        h('span', { class: 'rounded-full bg-zinc-800 px-2 py-0.5 text-zinc-200', text: side === 'boss' ? '老闆' : '下屬' })),
+      h('div', { class: 'rounded-[2.4rem] border border-zinc-700 bg-black p-2.5 shadow-2xl shadow-black/60' },
+        h('div', { class: 'relative flex h-[min(720px,calc(100vh-190px))] min-h-[520px] flex-col overflow-hidden rounded-[1.9rem]', style: 'background:#12151b' },
+          h('div', { class: 'mx-auto mt-1.5 h-5 w-28 rounded-full bg-black' }),
+          h('div', { class: 'flex items-center gap-2.5 border-b border-zinc-800 px-3.5 py-2' },
+            h('span', { class: 'flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#06C755] text-[11px] font-bold text-white', text: 'AI' }),
+            h('div', { class: 'min-w-0 flex-1' }, ph.title, ph.sub, selector)),
+          ph.list, samples,
+          h('div', { class: 'flex items-center gap-2 px-2.5 py-2.5', style: 'background:#12151b' }, ph.input, ph.send))));
+    phones[side] = ph;
+    return ph.root;
+  }
+  async function sendText(ph, raw) {
+    const text = str(raw).trim();
+    if (!text || !inputEnabled()) return;
+    const pid = personaOf(ph.side);
+    ph.send.disabled = true;
+    try {
+      await postJson('/api/simulator/text', { employee_id: pid, text });
+      if (ph.input.value.trim() === text) ph.input.value = '';
+      pollNow('messages');
+    } catch (e) { toast(`送出失敗：${e.message}`); }
+    finally { ph.send.disabled = !inputEnabled(); }
+  }
+  function taskIdOf(data) { try { return new URLSearchParams(str(data)).get('task_id') || ''; } catch (_) { return ''; } }
+  function onPostbackClick(ph, wrap, action, btn) {
+    if (btn.disabled || !inputEnabled()) return;
+    const data = str(action.data);
+    let act = '';
+    try { act = new URLSearchParams(data).get('action') || ''; } catch (_) { act = ''; }
+    if (act === 'reject') { openReject(ph, wrap, data); return; }
+    submitPostback(ph, wrap, data);
+  }
+  function openReject(ph, wrap, data) {
+    const slot = wrap.querySelector('.fx-reject');
+    if (slot.childElementCount) { slot.querySelector('input').focus(); return; }
+    const inp = h('input', { type: 'text', maxlength: '300', class: 'min-w-0 flex-1 rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-100 ring-1 ring-zinc-700 focus:outline-none focus:ring-amber-500', placeholder: '駁回原因（選填）', 'aria-label': '駁回原因' });
+    const go = () => { const c = inp.value.trim(); slot.replaceChildren(); submitPostback(ph, wrap, c ? `${data}&comment=${encodeURIComponent(c)}` : data); };
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); go(); } if (e.key === 'Escape') slot.replaceChildren(); });
+    slot.append(h('div', { class: 'mt-2 flex items-center gap-1.5' }, inp,
+      h('button', { type: 'button', class: 'rounded-md bg-amber-600 px-2 py-1 text-xs font-medium text-white hover:bg-amber-500', onclick: go }, '確認駁回'),
+      h('button', { type: 'button', class: 'rounded-md px-2 py-1 text-xs text-zinc-400 ring-1 ring-zinc-700 hover:text-zinc-200', onclick: () => slot.replaceChildren() }, '取消')));
+    inp.focus();
+  }
+  async function submitPostback(ph, wrap, data) {
+    wrap.dataset.clicked = '1';
+    refreshCards();
+    try {
+      await postJson('/api/simulator/postback', { employee_id: personaOf(ph.side), data });
+      pollNow('messages', 'tasks', 'audit');
+    } catch (e) {
+      wrap.dataset.clicked = '';
+      refreshCards();
+      toast(`操作失敗：${e.message}`);
+    }
+  }
+  function refreshCards() {
+    const en = inputEnabled();
+    document.querySelectorAll('.fx-wrap').forEach((w) => {
+      const tid = w.dataset.flexTask || '';
+      const task = tid ? S.tasksById[tid] : null;
+      const settled = task && task.status !== 'AwaitingApproval';
+      const clicked = w.dataset.clicked === '1';
+      w.querySelectorAll('button[data-pb]').forEach((b) => { b.disabled = !en || settled || clicked; });
+      if (settled || clicked) { const s = w.querySelector('.fx-reject'); if (s && s.childElementCount) s.replaceChildren(); }
+      const note = w.querySelector('.fx-status');
+      if (!w.querySelector('button[data-pb]')) { note.hidden = true; return; }
+      if (settled) { note.hidden = false; note.replaceChildren('任務目前狀態：', statusBadge(task.status)); }
+      else if (clicked) { note.hidden = false; note.replaceChildren('已送出，處理中…'); }
+      else note.hidden = true;
+    });
+  }
+  function buildMsg(m, ph) {
+    const inbound = m.direction === 'inbound';
+    const time = h('span', { class: 'shrink-0 self-end pb-0.5 text-[10px] text-zinc-500', title: absTime(m.timestamp), text: hm(m.timestamp) });
+    if (inbound) {
+      const txt = str(m.text) || (m.kind === 'postback' ? '(postback)' : m.kind === 'audio' ? '🎤 語音訊息' : '');
+      return h('div', { class: 'flex items-end justify-end gap-1.5', dataset: { seq: str(m.seq) } }, time,
+        h('div', { class: `max-w-[78%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[#06C755] px-3 py-2 text-[13.5px] leading-snug text-white ${m.kind === 'postback' ? 'ring-1 ring-white/30' : ''}`, title: m.kind === 'postback' ? 'postback' : null, text: txt }));
+    }
+    const avatar = h('span', { class: 'flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#06C755] text-[10px] font-bold text-white', 'aria-hidden': 'true', text: 'AI' });
+    let content;
+    if (m.kind === 'flex' && m.flex) {
+      const wrap = h('div', { class: 'fx-wrap min-w-0 flex-1 max-w-[262px]' });
+      let card;
+      try { card = renderBubble(m.flex, { onPostback: (a, b) => onPostbackClick(ph, wrap, a, b) }); }
+      catch (_) { card = h('div', { class: 'rounded-2xl bg-white px-3 py-2 text-[13px] text-zinc-900', text: str(m.alt_text) || '(Flex 訊息)' }); }
+      wrap.dataset.flexTask = [...card.querySelectorAll('button[data-pb]')].map((b) => taskIdOf(b.dataset.pb)).find(Boolean) || '';
+      wrap.append(card, h('div', { class: 'fx-status mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-zinc-400', hidden: true }), h('div', { class: 'fx-reject' }));
+      if (m.alt_text) wrap.title = str(m.alt_text);
+      content = wrap;
+    } else {
+      content = h('div', { class: 'max-w-[78%] whitespace-pre-wrap break-words rounded-2xl rounded-bl-md bg-zinc-800 px-3 py-2 text-[13.5px] leading-snug text-zinc-100', text: str(m.text) || str(m.alt_text) || (m.kind === 'audio' ? '🎤 語音訊息' : '') });
+    }
+    return h('div', { class: 'flex items-start gap-1.5', dataset: { seq: str(m.seq) } }, avatar, content, time);
+  }
+  function renderPhones() {
+    const staff = S.org.filter((e) => e && e.role === 'Staff');
+    const ph = phones.staff;
+    const optSig = staff.map((e) => e.employee_id + e.name).join('|');
+    if (ph.optSig !== optSig) {
+      ph.optSig = optSig;
+      const opts = staff.length ? staff : [{ employee_id: S.staffPersona, name: S.staffPersona }];
+      if (staff.length && !staff.some((e) => e.employee_id === S.staffPersona)) S.staffPersona = staff.some((e) => e.employee_id === 'emp_ming') ? 'emp_ming' : str(staff[0].employee_id);
+      ph.select.replaceChildren(...opts.map((e) => h('option', { value: str(e.employee_id), text: `${str(e.name)}（${str(e.employee_id)}）` })));
+      ph.select.value = S.staffPersona;
+    }
+    for (const side of ['boss', 'staff']) {
+      const p = phones[side], pid = personaOf(side);
+      const emp = S.orgById[pid];
+      p.title.textContent = 'Enterprise Agent OS';
+      p.sub.textContent = `以 ${emp ? str(emp.name) : pid} 身份${emp && emp.line_user_id ? ' · ' + str(emp.line_user_id) : ''}`;
+      if (p.renderedFor !== pid) { p.renderedFor = pid; for (const { el } of p.cache.values()) el.remove(); p.cache.clear(); p.lastCount = -1; }
+      const mine = S.msgs.filter((m) => m && m.employee_id != null && str(m.employee_id) === pid && m.seq != null);
+      const nearBottom = p.list.scrollHeight - p.list.scrollTop - p.list.clientHeight < 60;
+      const last = mine.length ? mine[mine.length - 1].seq : null;
+      if (p.lastCount === mine.length && p.lastSeq === last) continue;
+      const first = p.lastCount < 0;
+      p.lastCount = mine.length; p.lastSeq = last;
+      p.empty.hidden = mine.length > 0;
+      const holder = p.list;
+      p.empty.remove();
+      syncList(holder, mine, (m) => str(m.seq), () => '', (m) => buildMsg(m, p), p.cache);
+      holder.prepend(p.empty);
+      if (first || nearBottom) holder.scrollTop = holder.scrollHeight;
+    }
+    refreshCards();
+  }
+
+  // --------------------------------------------------------------- views
+  function setView(v) {
+    if (v !== 'tower' && v !== 'simulator') v = 'tower';
+    $('view-tower').hidden = v !== 'tower';
+    $('view-simulator').hidden = v !== 'simulator';
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      const on = b.dataset.tab === v;
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.className = 'tab-btn -mb-px border-b-2 px-3 py-2 text-sm ' + (on ? 'border-sky-400 text-zinc-50' : 'border-transparent text-zinc-400 hover:text-zinc-200');
+    });
+    if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
+    if (v === 'simulator') for (const p of Object.values(phones)) p.list.scrollTop = p.list.scrollHeight;
+  }
+  document.querySelectorAll('.tab-btn').forEach((b) => b.addEventListener('click', () => { location.hash = b.dataset.tab; }));
+  window.addEventListener('hashchange', () => setView(location.hash.slice(1)));
+
+  // ---------------------------------------------------------------- boot
+  $('phones').append(makePhone('boss'), makePhone('staff'));
+  setView(location.hash.slice(1));
+  renderMeta();
+  setInterval(() => { document.querySelectorAll('[data-rel]').forEach((el) => { el.textContent = relTime(el.dataset.rel); }); }, 5000);
+  window.addEventListener('unhandledrejection', (e) => { console.error('unhandled', e.reason); e.preventDefault(); });
+
+  makePoller('meta', () => '/api/meta', 15000, (d) => {
+    const sig = JSON.stringify(d);
+    if (sig === S.sigs.meta) return;
+    S.sigs.meta = sig; S.meta = d && typeof d === 'object' ? d : {}; renderMeta();
+  });
+  makePoller('tools', () => '/api/tools', 60000, (d) => {
+    S.toolList = asArr(d).filter((t) => t && typeof t === 'object');
+    S.tools = {}; for (const t of S.toolList) S.tools[str(t.name)] = t;
+    renderRoster(); renderTasks();
+  });
+  makePoller('org', () => '/api/org', 1500, (d) => {
+    const org = asArr(d).filter((e) => e && typeof e === 'object' && e.employee_id != null);
+    const sig = JSON.stringify(org);
+    if (sig !== S.orgSig) { S.org = org; S.orgSig = sig; S.orgById = {}; for (const e of org) S.orgById[str(e.employee_id)] = e; }
+    renderRoster(); renderTasks(); renderAudit(); renderPhones();
+  });
+  makePoller('tasks', () => '/api/tasks', 1500, (d) => {
+    S.tasks = asArr(d).filter((t) => t && typeof t === 'object');
+    S.tasksById = {}; for (const t of S.tasks) S.tasksById[str(t.task_id)] = t;
+    renderTasks(); renderCounters(); renderSimSide(); refreshCards();
+  });
+  makePoller('audit', () => '/api/audit-logs?limit=200', 1500, (d) => {
+    S.audit = asArr(d).filter((a) => a && typeof a === 'object');
+    renderAudit(); renderCounters();
+  });
+  makePoller('messages', () => '/api/simulator/messages', 1000, (d) => {
+    S.msgs = asArr(d).filter((m) => m && typeof m === 'object');
+    renderPhones();
+  });
+})();
+</script>
+</body>
+</html>
