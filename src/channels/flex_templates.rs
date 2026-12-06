@@ -1,5 +1,6 @@
-//! LINE Flex Message builders: the Approval Card pushed to the assignee and the
-//! Completion Report Card pushed back to the requester.
+//! LINE Flex Message builders: how the LINE adapter renders the core's semantic cards
+//! (the Approval Card pushed to the assignee and the Completion Report Card pushed
+//! back to the requester). Another platform gets its own renderer next to its adapter.
 //!
 //! Output is the `contents` of a `flex` message (one `bubble`). LINE rejects a bubble
 //! with empty text nodes or oversized payloads, so every string is clipped and given a
@@ -7,13 +8,13 @@
 
 use serde_json::{json, Value};
 
-use super::base::{ApprovalCard, CompletionReportCard, OutboundCard};
-use crate::core::schemas::{postback_data, PostbackAction, TaskStatus};
+use crate::core::messaging::{ApprovalCard, CompletionReportCard, OutboundCard};
+use crate::core::schemas::{decision_data, ApprovalDecision, TaskStatus};
 
 pub const APPROVAL_BADGE: &str = "主管交辦任務 • 待核准";
 pub const REPORT_BADGE: &str = "任務結案回報";
-pub const APPROVE_LABEL: &str = "核准並回報老闆";
-pub const REJECT_LABEL: &str = "退回 / 取消";
+pub const APPROVE_LABEL: &str = ApprovalDecision::Approve.label_zh();
+pub const REJECT_LABEL: &str = ApprovalDecision::Reject.label_zh();
 
 const LINE_GREEN: &str = "#06C755";
 const NEUTRAL_BUTTON: &str = "#E5E7EB";
@@ -105,7 +106,7 @@ fn header(badge: &str, subtitle: &str, background: &str) -> Value {
 
 fn postback_button(
     label: &str,
-    action: PostbackAction,
+    decision: ApprovalDecision,
     task_id: &str,
     style: &str,
     color: &str,
@@ -118,7 +119,7 @@ fn postback_button(
         "action": {
             "type": "postback",
             "label": label,
-            "data": postback_data(action, task_id),
+            "data": decision_data(decision, task_id),
             "displayText": label
         }
     })
@@ -191,8 +192,8 @@ pub fn approval_card(card: &ApprovalCard) -> Value {
             "layout": "vertical",
             "spacing": "sm",
             "contents": [
-                postback_button(APPROVE_LABEL, PostbackAction::Approve, &card.task_id, "primary", LINE_GREEN),
-                postback_button(REJECT_LABEL, PostbackAction::Reject, &card.task_id, "secondary", NEUTRAL_BUTTON),
+                postback_button(APPROVE_LABEL, ApprovalDecision::Approve, &card.task_id, "primary", LINE_GREEN),
+                postback_button(REJECT_LABEL, ApprovalDecision::Reject, &card.task_id, "secondary", NEUTRAL_BUTTON),
                 task_id_footnote(&card.task_id)
             ]
         }

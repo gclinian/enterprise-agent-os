@@ -323,7 +323,12 @@ mod tests {
             role: crate::core::schemas::EmployeeRole::Executive,
             department: "總經理室".into(),
             manager_id: None,
-            line_user_id: "sim_boss".into(),
+            channel_identities: [(
+                crate::core::schemas::ChannelId::new("chat"),
+                "U-boss".to_string(),
+            )]
+            .into_iter()
+            .collect(),
             allowed_tools: vec![],
         };
         let ming = EmployeeProfile {
@@ -333,15 +338,21 @@ mod tests {
             role: crate::core::schemas::EmployeeRole::Staff,
             department: "企業業務部".into(),
             manager_id: Some("emp_boss".into()),
-            line_user_id: "sim_ming".into(),
+            channel_identities: [(
+                crate::core::schemas::ChannelId::new("chat"),
+                "U-ming".to_string(),
+            )]
+            .into_iter()
+            .collect(),
             allowed_tools: vec!["query_crm_quotes".into()],
         };
         let prompt = dispatch_system_prompt(&boss, &[ming]);
         assert!(prompt
             .contains("employee_id: emp_ming｜姓名: 王小明｜別名: 小明、Ming｜部門: 企業業務部"));
         assert!(prompt.contains("\"assignee_id\""));
-        // Channel ids and tool permissions are never sent to the model.
-        assert!(!prompt.contains("sim_ming"));
+        // Channel identities and tool permissions are never sent to the model.
+        assert!(!prompt.contains("U-ming"));
+        assert!(!prompt.contains("chat"));
         assert!(!prompt.contains("query_crm_quotes"));
     }
 }

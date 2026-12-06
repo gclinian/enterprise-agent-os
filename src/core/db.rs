@@ -16,7 +16,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 
-use super::schemas::{AuditRecord, ProposedAction, TaskContract, TaskStatus};
+use super::schemas::{AuditRecord, ChannelAddress, ProposedAction, TaskContract, TaskStatus};
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -32,8 +32,13 @@ pub enum DbError {
 
 /// Versioned, embedded migrations. `include_str!` keeps the binary self-contained and
 /// makes cargo rebuild when a migration file changes.
-const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("../../migrations/0001_init.sql")),
+    (
+        "0002_task_reply_address",
+        include_str!("../../migrations/0002_task_reply_address.sql"),
+    ),
+];
 
 /// Open (creating if needed) the SQLite database and bring the schema up to date.
 pub async fn connect(database_url: &str) -> Result<SqlitePool, DbError> {
@@ -115,7 +120,8 @@ pub trait TaskRepository: Send + Sync {
 
     async fn list_by_status(&self, statuses: &[TaskStatus]) -> Result<Vec<TaskContract>, DbError>;
 
-    /// Persist every mutable field of `task`, but only if the stored row is still in
+    /// Persist every mutable field of `task` (identity, objective and the reply
+    /// address are fixed at insert), but only if the stored row is still in
     /// `expected_status` (compare-and-swap). Returns `false` when another actor moved
     /// the task first — this is what makes a double-tapped "Approve" execute once.
     async fn update_if_status(
@@ -142,7 +148,8 @@ pub trait AuditRepository: Send + Sync {
 // ---------------------------------------------------------------------------
 
 const TASK_COLUMNS: &str = "task_id, requester_id, assignee_id, objective, status, prep_findings, \
-     proposed_actions, execution_results, final_report, created_at, updated_at";
+     proposed_actions, execution_results, final_report, reply_channel, reply_user_id, \
+     created_at, updated_at";
 
 const AUDIT_COLUMNS: &str = "id, timestamp, task_id, actor_id, on_behalf_of_id, agent_name, \
      action_type, tool_name, detail_json, status";
@@ -178,6 +185,13 @@ fn task_from_row(row: &SqliteRow) -> Result<TaskContract, DbError> {
     let execution_results: String = row.try_get("execution_results")?;
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+    let reply_channel: Option<String> = row.try_get("reply_channel")?;
+    let reply_user_id: Option<String> = row.try_get("reply_user_id")?;
+    // Both halves or nothing: half an address cannot be routed.
+    let reply_to = match (reply_channel, reply_user_id) {
+        (Some(channel), Some(user_id)) => Some(ChannelAddress::new(channel, user_id)),
+        _ => None,
+    };
 
     Ok(TaskContract {
         task_id: row.try_get("task_id")?,
@@ -191,6 +205,7 @@ fn task_from_row(row: &SqliteRow) -> Result<TaskContract, DbError> {
         execution_results: serde_json::from_str::<Vec<serde_json::Value>>(&execution_results)
             .map_err(|e| corrupt_task(format!("execution_results: {e}")))?,
         final_report: row.try_get("final_report")?,
+        reply_to,
         created_at,
         updated_at,
     })
@@ -203,8 +218,9 @@ impl TaskRepository for SqliteTaskRepository {
         let execution_results = encode_json("execution_results", &task.execution_results)?;
         sqlx::query(
             "INSERT INTO tasks (task_id, requester_id, assignee_id, objective, status, \
-             prep_findings, proposed_actions, execution_results, final_report, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             prep_findings, proposed_actions, execution_results, final_report, \
+             reply_channel, reply_user_id, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.requester_id)
@@ -215,6 +231,8 @@ impl TaskRepository for SqliteTaskRepository {
         .bind(proposed_actions)
         .bind(execution_results)
         .bind(&task.final_report)
+        .bind(task.reply_to.as_ref().map(|a| a.channel.as_str()))
+        .bind(task.reply_to.as_ref().map(|a| a.user_id.as_str()))
         .bind(task.created_at)
         .bind(task.updated_at)
         .execute(&self.pool)
@@ -394,10 +412,12 @@ mod tests {
     async fn task_round_trip_and_compare_and_swap() {
         let repo = SqliteTaskRepository::new(memory_pool().await);
         let mut task = TaskContract::new_dispatched("t1", "emp_boss", "emp_ming", "確認報價");
+        task.reply_to = Some(ChannelAddress::new("chat", "U-boss"));
         repo.insert(&task).await.expect("insert");
 
         let loaded = repo.get("t1").await.expect("get").expect("exists");
         assert_eq!(loaded.objective, "確認報價");
+        assert_eq!(loaded.reply_to, task.reply_to);
         assert_eq!(loaded.status, TaskStatus::Dispatched);
         assert_eq!(
             loaded.created_at.timestamp_millis(),
@@ -419,7 +439,17 @@ mod tests {
         let loaded = repo.get("t1").await.expect("get").expect("exists");
         assert_eq!(loaded.status, TaskStatus::PrepRunning);
         assert_eq!(loaded.proposed_actions, task.proposed_actions);
+        assert_eq!(
+            loaded.reply_to, task.reply_to,
+            "updates leave the reply address alone"
+        );
         assert!(repo.get("missing").await.expect("get").is_none());
+
+        // A task without a reply address round-trips as `None`.
+        let bare = TaskContract::new_dispatched("t2", "emp_boss", "emp_ming", "無回覆位址");
+        repo.insert(&bare).await.expect("insert");
+        let loaded_bare = repo.get("t2").await.expect("get").expect("exists");
+        assert_eq!(loaded_bare.reply_to, None);
 
         let by_status = repo
             .list_by_status(&[TaskStatus::PrepRunning, TaskStatus::Approved])

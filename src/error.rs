@@ -7,9 +7,9 @@ use axum::Json;
 use serde_json::json;
 use thiserror::Error;
 
-use crate::channels::ChannelError;
 use crate::core::audit::AuditError;
 use crate::core::db::DbError;
+use crate::core::messaging::ChannelError;
 use crate::core::org::OrgError;
 
 #[derive(Debug, Error)]
@@ -84,6 +84,11 @@ impl From<ChannelError> for AppError {
     fn from(error: ChannelError) -> Self {
         match error {
             ChannelError::InvalidPayload(reason) => AppError::BadRequest(reason),
+            ChannelError::Unauthorized(reason) => AppError::Unauthorized(reason),
+            ChannelError::UnknownChannel(channel) => {
+                AppError::NotFound(format!("no channel named `{channel}` is connected"))
+            }
+            ChannelError::Unsupported(reason) => AppError::NotFound(reason),
             other => AppError::Internal(other.into()),
         }
     }

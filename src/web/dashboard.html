@@ -101,7 +101,7 @@
   <!-- ============ View 2: Simulator ============ -->
   <section id="view-simulator" class="p-4" role="tabpanel" hidden>
     <div id="sim-banner" class="mb-4 flex items-start gap-2 rounded-lg border border-amber-700/60 bg-amber-950/40 px-4 py-2.5 text-sm text-amber-200" role="alert" hidden>
-      <span aria-hidden="true">⚠</span><span>LINE Live 模式：模擬器輸入已停用，此處僅即時鏡像 LINE 對話（設定 SIMULATOR_INPUT=on 可強制開啟）</span>
+      <span aria-hidden="true">⚠</span><span id="sim-banner-text">Live 模式：模擬器通道已停用，此處僅即時鏡像真實通道上的對話（設定 SIMULATOR_INPUT=on 可強制開啟）</span>
     </div>
     <div class="grid gap-4 lg:grid-cols-12">
       <div id="phones" class="lg:col-span-8 flex flex-wrap justify-center gap-6 min-w-0"></div>
@@ -251,12 +251,22 @@
     for (const [k, ent] of cache) if (!seen.has(k)) { ent.el.remove(); cache.delete(k); }
   }
 
+  // One employee's bound channel identities as [channel, userId] pairs.
+  function identitiesOf(e) {
+    const ids = e && e.channel_identities && typeof e.channel_identities === 'object' ? e.channel_identities : {};
+    return Object.keys(ids).sort().map((ch) => [str(ch), str(ids[ch])]);
+  }
+
   // ------------------------------------------------------------------ header
   function renderMeta() {
     const m = S.meta || {};
     const mode = $('pill-mode');
-    const live = m.mode === 'line';
-    mode.textContent = live ? 'LINE Live' : 'Simulator Mode';
+    // Channel names come from the server: the dashboard knows no platform by name.
+    const external = asArr(m.channels).filter((c) => c && !c.simulator).map((c) => str(c.id));
+    const live = m.mode === 'live';
+    mode.textContent = live ? `${external.map((c) => c.toUpperCase()).join(' + ') || 'Channel'} Live` : 'Simulator Mode';
+    mode.title = live ? `已連接的通訊通道：${external.join('、')}` : '未連接外部通訊通道，使用內建模擬器';
+    $('sim-banner-text').textContent = `Live 模式（${external.join('、') || '外部通道'}）：模擬器通道已停用，此處僅即時鏡像真實通道上的對話（設定 SIMULATOR_INPUT=on 可強制開啟）`;
     mode.className = 'rounded-full px-2.5 py-0.5 ring-1 ' + (live ? 'bg-emerald-950/60 text-emerald-300 ring-emerald-800' : 'bg-sky-950/60 text-sky-300 ring-sky-800');
     const llm = $('pill-llm');
     const llmLive = m.llm_mode === 'live';
@@ -290,7 +300,10 @@
       write ? LOCK() : null, str(name), write ? h('span', { class: 'font-sans text-[10px] text-amber-400/90', text: '需核准' }) : null);
   }
   function renderRoster() {
-    const sig = JSON.stringify([S.org, S.toolList.map((t) => [t && t.name, t && t.risk_level, t && t.description])]);
+    // Channels currently connected (null until /api/meta has loaded): an identity on a channel that is
+    // not connected cannot be used to reach the person.
+    const connected = S.meta && Array.isArray(S.meta.channels) ? new Set(S.meta.channels.map((c) => str(c && c.id))) : null;
+    const sig = JSON.stringify([S.org, S.toolList.map((t) => [t && t.name, t && t.risk_level, t && t.description]), connected ? [...connected] : null]);
     if (sig === S.sigs.roster) return;
     S.sigs.roster = sig;
     const list = [...S.org].sort((a, b) => (ROLE_ORDER[a.role] ?? 9) - (ROLE_ORDER[b.role] ?? 9));
@@ -308,7 +321,12 @@
           h('span', { class: `shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ${ROLE_CLS[e.role] || ROLE_CLS.Staff}`, text: str(e.role) || '—' })),
         h('div', { class: 'mt-1.5 flex flex-wrap gap-x-3 text-[10px] text-zinc-500' },
           h('span', null, 'id ', h('span', { class: 'mono text-zinc-400', text: str(e.employee_id) })),
-          h('span', null, 'LINE ', h('span', { class: 'mono text-zinc-400', text: str(e.line_user_id) || '—' }))),
+          identitiesOf(e).map(([ch, uid]) => {
+            const off = connected && !connected.has(ch);
+            return h('span', { class: off ? 'opacity-40' : null, title: off ? `${ch} 通道目前未連線` : `在 ${ch} 通道上的使用者 ID` }, ch + ' ', h('span', { class: 'mono text-zinc-400', text: uid }));
+          }),
+          !identitiesOf(e).length ? h('span', { class: 'text-amber-400/80', text: '尚未綁定任何通道' })
+            : connected && !identitiesOf(e).some(([ch]) => connected.has(ch)) ? h('span', { class: 'text-amber-400/90', title: '此員工在所有已連線的通道上都沒有綁定帳號，訊息與核准卡無法送達', text: '⚠ 目前無法送達' }) : null),
         h('div', { class: 'mt-2 flex flex-wrap gap-1' }, tools.length ? tools.map((t) => toolChip(t)) : h('span', { class: 'text-xs text-zinc-600', text: '—' })));
     }));
   }
@@ -720,19 +738,24 @@
   }
   function buildMsg(m, ph) {
     const inbound = m.direction === 'inbound';
-    const time = h('span', { class: 'shrink-0 self-end pb-0.5 text-[10px] text-zinc-500', title: absTime(m.timestamp), text: hm(m.timestamp) });
+    // Which channel carried the message (shown when it is a real one) and whether it got through.
+    const via = m.channel && m.channel !== 'simulator' ? str(m.channel) : '';
+    const time = h('span', { class: 'shrink-0 self-end pb-0.5 text-right text-[10px] leading-tight text-zinc-500', title: absTime(m.timestamp) + (m.channel ? ` · ${str(m.channel)}` : '') },
+      m.delivered === false ? h('span', { class: 'block font-medium text-red-400', text: '未送達' }) : null,
+      via ? h('span', { class: 'block uppercase tracking-wide text-zinc-600', text: via }) : null,
+      hm(m.timestamp));
     if (inbound) {
-      const txt = str(m.text) || (m.kind === 'postback' ? '(postback)' : m.kind === 'audio' ? '🎤 語音訊息' : '');
+      const txt = str(m.text) || (m.kind === 'decision' ? '(已回覆卡片)' : m.kind === 'audio' ? '🎤 語音訊息' : '');
       return h('div', { class: 'flex items-end justify-end gap-1.5', dataset: { seq: str(m.seq) } }, time,
-        h('div', { class: `max-w-[78%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[#06C755] px-3 py-2 text-[13.5px] leading-snug text-white ${m.kind === 'postback' ? 'ring-1 ring-white/30' : ''}`, title: m.kind === 'postback' ? 'postback' : null, text: txt }));
+        h('div', { class: `max-w-[78%] whitespace-pre-wrap break-words rounded-2xl rounded-br-md bg-[#06C755] px-3 py-2 text-[13.5px] leading-snug text-white ${m.kind === 'decision' ? 'ring-1 ring-white/30' : ''}`, title: m.kind === 'decision' ? '卡片按鈕回覆' : null, text: txt }));
     }
     const avatar = h('span', { class: 'flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#06C755] text-[10px] font-bold text-white', 'aria-hidden': 'true', text: 'AI' });
     let content;
-    if (m.kind === 'flex' && m.flex) {
+    if (m.kind === 'card' && m.flex) {
       const wrap = h('div', { class: 'fx-wrap min-w-0 flex-1 max-w-[262px]' });
       let card;
       try { card = renderBubble(m.flex, { onPostback: (a, b) => onPostbackClick(ph, wrap, a, b) }); }
-      catch (_) { card = h('div', { class: 'rounded-2xl bg-white px-3 py-2 text-[13px] text-zinc-900', text: str(m.alt_text) || '(Flex 訊息)' }); }
+      catch (_) { card = h('div', { class: 'rounded-2xl bg-white px-3 py-2 text-[13px] text-zinc-900', text: str(m.alt_text) || '(卡片訊息)' }); }
       wrap.dataset.flexTask = [...card.querySelectorAll('button[data-pb]')].map((b) => taskIdOf(b.dataset.pb)).find(Boolean) || '';
       wrap.append(card, h('div', { class: 'fx-status mt-1.5 flex flex-wrap items-center gap-1 text-[11px] text-zinc-400', hidden: true }), h('div', { class: 'fx-reject' }));
       if (m.alt_text) wrap.title = str(m.alt_text);
@@ -757,7 +780,8 @@
       const p = phones[side], pid = personaOf(side);
       const emp = S.orgById[pid];
       p.title.textContent = 'Enterprise Agent OS';
-      p.sub.textContent = `以 ${emp ? str(emp.name) : pid} 身份${emp && emp.line_user_id ? ' · ' + str(emp.line_user_id) : ''}`;
+      const boundOn = identitiesOf(emp).map(([ch]) => ch);
+      p.sub.textContent = `以 ${emp ? str(emp.name) : pid} 身份${boundOn.length ? ' · ' + boundOn.join(' / ') : ''}`;
       if (p.renderedFor !== pid) { p.renderedFor = pid; for (const { el } of p.cache.values()) el.remove(); p.cache.clear(); p.lastCount = -1; }
       const mine = S.msgs.filter((m) => m && m.employee_id != null && str(m.employee_id) === pid && m.seq != null);
       const nearBottom = p.list.scrollHeight - p.list.scrollTop - p.list.clientHeight < 60;
@@ -801,7 +825,7 @@
   makePoller('meta', () => '/api/meta', 15000, (d) => {
     const sig = JSON.stringify(d);
     if (sig === S.sigs.meta) return;
-    S.sigs.meta = sig; S.meta = d && typeof d === 'object' ? d : {}; renderMeta();
+    S.sigs.meta = sig; S.meta = d && typeof d === 'object' ? d : {}; renderMeta(); renderRoster();
   });
   makePoller('tools', () => '/api/tools', 60000, (d) => {
     S.toolList = asArr(d).filter((t) => t && typeof t === 'object');

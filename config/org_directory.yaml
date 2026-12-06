@@ -1,8 +1,17 @@
 # Org Directory (demo roster).
 #
-# `line_user_id` supports `${ENV_VAR:-fallback}` placeholders: when the env var is unset
-# or empty the fallback is used, so the same file works for Simulator Mode (`sim_*` ids)
-# and for a live LINE demo (real `U...` user ids copied from the server log).
+# `channel_identities` binds one employee to their account on each messaging channel:
+#
+#     channel_identities:
+#       <channel id>: <that channel's id for this person>
+#
+# The channel id is the adapter's name (`line`, `simulator`, later `slack`, `teams`, ...).
+# One person can be bound on several channels; the same person is then recognised on
+# all of them and answered on the one they wrote from.
+#
+# Values support `${ENV_VAR:-fallback}` placeholders. An entry that resolves to an empty
+# string is dropped ("not bound on this channel yet"), so the same file works for
+# Simulator Mode and for a live demo once the real ids are in `.env`.
 #
 # In production this file is replaced by an `OrgDirectory` adapter backed by
 # Okta / Entra ID (identity) and OpenFGA (tool permissions). See README.
@@ -14,7 +23,9 @@ employees:
     role: Executive
     department: 總經理室
     manager_id: null
-    line_user_id: "${BOSS_LINE_USER_ID:-sim_boss}"
+    channel_identities:
+      line: "${BOSS_LINE_USER_ID:-}"
+      simulator: sim_boss
     allowed_tools: []
 
   - employee_id: emp_ming
@@ -23,7 +34,9 @@ employees:
     role: Staff
     department: 企業業務部
     manager_id: emp_boss
-    line_user_id: "${STAFF_MING_LINE_USER_ID:-sim_ming}"
+    channel_identities:
+      line: "${STAFF_MING_LINE_USER_ID:-}"
+      simulator: sim_ming
     allowed_tools:
       - query_crm_quotes
       - check_calendar
@@ -38,6 +51,8 @@ employees:
     role: Staff
     department: 法務部
     manager_id: emp_boss
-    line_user_id: "${STAFF_LIN_LINE_USER_ID:-sim_lin}"
+    channel_identities:
+      line: "${STAFF_LIN_LINE_USER_ID:-}"
+      simulator: sim_lin
     allowed_tools:
       - query_contract_templates

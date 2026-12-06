@@ -1,9 +1,11 @@
 //! End-to-end tests of the whole pipeline with a deterministic `MockLlmClient`, the
-//! in-memory channel and an in-memory SQLite database. No network, no API keys.
+//! simulator channel and an in-memory SQLite database. No internet, no API keys.
 //!
 //! What runs for real: the workflow engine, both agents, the tool registry (with its
 //! permission / HITL / audit invariants), the mock enterprise backend, SQLite, the
-//! Flex templates, and — in the HTTP tests — the Axum router.
+//! channel hub, the Flex templates, and — in the HTTP tests — the Axum router. The
+//! channel tests at the end additionally run the real LINE adapter against a local
+//! stand-in for the LINE API, next to a second, made-up messaging platform.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -11,18 +13,22 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use axum::Router;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::{routing, Json, Router};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use enterprise_agent_os::agents::{AgentError, EventOutcome, WorkflowError};
-use enterprise_agent_os::channels::{MessageDirection, SimulatorMessage, SimulatorMessageKind};
+use enterprise_agent_os::channels::{
+    ChannelError, ChannelRegistration, FeedMessage, FeedMessageKind, LineChannelAdapter,
+    MessagingChannel, OutboundCard, WebhookOutcome, WebhookReceiver, WebhookReply,
+};
 use enterprise_agent_os::config::AppConfig;
 use enterprise_agent_os::core::db;
 use enterprise_agent_os::core::org::{YamlOrgDirectory, DEFAULT_ORG_DIRECTORY_YAML};
 use enterprise_agent_os::core::schemas::{
-    AuditRecord, NormalizedEvent, PostbackAction, TaskContract, TaskStatus,
+    ApprovalDecision, AuditRecord, ChannelAddress, ChannelId, EventPayload, NormalizedEvent,
+    TaskContract, TaskStatus,
 };
 use enterprise_agent_os::llm::{
     ChatMessage, ChatRole, LlmClient, LlmError, LlmResponse, LlmToolCall, LlmToolSpec,
@@ -36,9 +42,15 @@ use enterprise_agent_os::{build_app, build_state, AppDependencies};
 const SUPERVISOR_MODEL: &str = "mock-supervisor";
 const STAFF_MODEL: &str = "mock-staff";
 
+// The demo roster's ids on the simulator channel.
 const BOSS: &str = "sim_boss";
 const MING: &str = "sim_ming";
 const LIN: &str = "sim_lin";
+
+/// The address of a simulator persona.
+fn sim(user_id: &str) -> ChannelAddress {
+    ChannelAddress::new("simulator", user_id)
+}
 
 const INSTRUCTION: &str = "請小明跟大安科技的李副總確認 Q3 報價，並約下週開會討論 SLA 條款";
 const ACK_TEXT: &str = "已將任務派發給王小明的助理，待對方確認細節後立即回報。";
@@ -372,10 +384,28 @@ impl Harness {
     }
 
     async fn build_with_org(config: AppConfig, llm: Arc<dyn LlmClient>, org_yaml: &str) -> Self {
+        Self::build_with_channels(config, llm, org_yaml, &[], Vec::new()).await
+    }
+
+    /// `org_env` stands in for the process environment when the roster's
+    /// `${VAR:-default}` placeholders are expanded (hermetic: whatever the developer's
+    /// shell exports is ignored). `channels` are the external channel adapters; none
+    /// means Simulator Mode.
+    async fn build_with_channels(
+        config: AppConfig,
+        llm: Arc<dyn LlmClient>,
+        org_yaml: &str,
+        org_env: &[(&str, &str)],
+        channels: Vec<ChannelRegistration>,
+    ) -> Self {
         let pool = db::connect(&config.database_url).await.expect("database");
-        // Hermetic: ignore whatever LINE ids the developer's shell exports.
-        let org =
-            YamlOrgDirectory::from_yaml_str_with_env(org_yaml, |_| None).expect("valid roster");
+        let org = YamlOrgDirectory::from_yaml_str_with_env(org_yaml, |key| {
+            org_env
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+        .expect("valid roster");
         let mock_tools = Arc::new(LocalMockToolProvider::new());
         let state = build_state(AppDependencies {
             config: config.clone(),
@@ -384,6 +414,7 @@ impl Harness {
             llm,
             llm_mode: LlmMode::Live,
             tool_providers: vec![mock_tools.clone()],
+            channels,
         })
         .await
         .expect("state");
@@ -404,7 +435,10 @@ impl Harness {
 
     /// Boss text → the task parked in `AwaitingApproval`.
     async fn dispatch(&self, instruction: &str) -> String {
-        match self.send(NormalizedEvent::text(BOSS, instruction)).await {
+        match self
+            .send(NormalizedEvent::text(sim(BOSS), instruction))
+            .await
+        {
             Ok(EventOutcome::AwaitingApproval { task_id }) => task_id,
             other => panic!("expected AwaitingApproval, got {other:?}"),
         }
@@ -413,11 +447,16 @@ impl Harness {
     async fn decide(
         &self,
         sender: &str,
-        action: PostbackAction,
+        decision: ApprovalDecision,
         task_id: &str,
     ) -> Result<EventOutcome, WorkflowError> {
-        self.send(NormalizedEvent::postback(sender, action, task_id, None))
-            .await
+        self.send(NormalizedEvent::decision(
+            sim(sender),
+            decision,
+            task_id,
+            None,
+        ))
+        .await
     }
 
     async fn task(&self, task_id: &str) -> TaskContract {
@@ -441,8 +480,9 @@ impl Harness {
         self.state.audit.recent(500).await.expect("audit")
     }
 
-    async fn outbound(&self, user_id: &str) -> Vec<SimulatorMessage> {
-        self.state.simulator.outbound_for(user_id).await
+    /// What the bot sent to a simulator persona.
+    async fn outbound(&self, user_id: &str) -> Vec<FeedMessage> {
+        self.state.feed.outbound_for(&sim(user_id)).await
     }
 
     async fn outbound_texts(&self, user_id: &str) -> Vec<String> {
@@ -457,7 +497,7 @@ impl Harness {
         self.outbound(user_id)
             .await
             .into_iter()
-            .filter(|m| m.kind == SimulatorMessageKind::Flex)
+            .filter(|m| m.kind == FeedMessageKind::Card)
             .filter_map(|m| m.flex)
             .collect()
     }
@@ -583,7 +623,7 @@ async fn happy_path_dispatch_prep_approve_execute_report() {
     }
 
     // --- Assignee taps Approve -> resume from SQLite -> write executes -> report ---
-    let approve = NormalizedEvent::from_postback_data(MING, &flex_postbacks(&cards[0])[0])
+    let approve = NormalizedEvent::from_decision_data(sim(MING), &flex_postbacks(&cards[0])[0])
         .expect("button payload parses");
     assert_eq!(
         h.send(approve).await.expect("approve"),
@@ -710,8 +750,7 @@ async fn rejection_path_never_executes_the_write_tool() {
     let (h, _llm) = Harness::scripted(StaffScript::Diligent).await;
     let task_id = h.dispatch(INSTRUCTION).await;
 
-    let reject = NormalizedEvent::from_postback_data(
-        MING,
+    let reject = NormalizedEvent::from_decision_data(sim(MING),
         &format!("action=reject&task_id={task_id}&comment=%E5%AE%A2%E6%88%B6%E4%B8%8B%E9%80%B1%E5%87%BA%E5%9C%8B"),
     )
     .expect("parses");
@@ -769,7 +808,7 @@ async fn rejection_path_never_executes_the_write_tool() {
     );
 
     // A rejected task cannot be approved afterwards.
-    let late_approve = h.decide(MING, PostbackAction::Approve, &task_id).await;
+    let late_approve = h.decide(MING, ApprovalDecision::Approve, &task_id).await;
     assert!(matches!(
         late_approve,
         Err(WorkflowError::NotAwaitingApproval {
@@ -963,7 +1002,7 @@ async fn model_that_calls_a_write_tool_during_prep_is_stopped_by_the_registry() 
     assert_eq!(task.proposed_actions.len(), 1);
 
     // Only after the human approves does the very same call succeed.
-    h.decide(MING, PostbackAction::Approve, &task_id)
+    h.decide(MING, ApprovalDecision::Approve, &task_id)
         .await
         .expect("approve");
     assert_eq!(h.mock_tools.meetings().await.len(), 1);
@@ -1014,7 +1053,7 @@ async fn permission_isolation_holds_end_to_end_for_the_legal_employee() {
 
     // Approving a task with no write actions completes without touching any system.
     assert_eq!(
-        h.decide(LIN, PostbackAction::Approve, &task_id)
+        h.decide(LIN, ApprovalDecision::Approve, &task_id)
             .await
             .expect("approve"),
         EventOutcome::Completed {
@@ -1037,7 +1076,9 @@ async fn only_the_assignee_can_decide_and_only_once() {
 
     // A colleague and even the requesting boss cannot approve on the assignee's behalf.
     for (intruder, employee_id) in [(LIN, "emp_lin"), (BOSS, "emp_boss")] {
-        let result = h.decide(intruder, PostbackAction::Approve, &task_id).await;
+        let result = h
+            .decide(intruder, ApprovalDecision::Approve, &task_id)
+            .await;
         match result {
             Err(WorkflowError::NotAssignee { sender_id, .. }) => assert_eq!(sender_id, employee_id),
             other => panic!("expected NotAssignee, got {other:?}"),
@@ -1056,8 +1097,8 @@ async fn only_the_assignee_can_decide_and_only_once() {
 
     // Two approvals racing (double tap / webhook redelivery): exactly one executes.
     let (first, second) = tokio::join!(
-        h.decide(MING, PostbackAction::Approve, &task_id),
-        h.decide(MING, PostbackAction::Approve, &task_id),
+        h.decide(MING, ApprovalDecision::Approve, &task_id),
+        h.decide(MING, ApprovalDecision::Approve, &task_id),
     );
     let completed = [&first, &second]
         .iter()
@@ -1076,11 +1117,11 @@ async fn only_the_assignee_can_decide_and_only_once() {
 
     // And a late third tap changes nothing.
     assert!(h
-        .decide(MING, PostbackAction::Approve, &task_id)
+        .decide(MING, ApprovalDecision::Approve, &task_id)
         .await
         .is_err());
     assert!(h
-        .decide(MING, PostbackAction::Reject, &task_id)
+        .decide(MING, ApprovalDecision::Reject, &task_id)
         .await
         .is_err());
     assert_eq!(h.mock_tools.meetings().await.len(), 1);
@@ -1092,7 +1133,7 @@ async fn only_the_assignee_can_decide_and_only_once() {
     );
 
     assert!(matches!(
-        h.decide(MING, PostbackAction::Approve, "no-such-task")
+        h.decide(MING, ApprovalDecision::Approve, "no-such-task")
             .await,
         Err(WorkflowError::TaskNotFound(_))
     ));
@@ -1103,7 +1144,7 @@ async fn staff_and_unknown_senders_cannot_dispatch_tasks() {
     let (h, llm) = Harness::scripted(StaffScript::Diligent).await;
 
     let from_staff = h
-        .send(NormalizedEvent::text(MING, "請美玲幫我查合約"))
+        .send(NormalizedEvent::text(sim(MING), "請美玲幫我查合約"))
         .await;
     assert!(matches!(
         from_staff,
@@ -1112,13 +1153,18 @@ async fn staff_and_unknown_senders_cannot_dispatch_tasks() {
     assert!(h.outbound_texts(MING).await[0].contains("僅開放主管"));
 
     let from_stranger = h
-        .send(NormalizedEvent::text("U_stranger", INSTRUCTION))
+        .send(NormalizedEvent::text(sim("U_stranger"), INSTRUCTION))
         .await;
     assert!(
-        matches!(from_stranger, Err(WorkflowError::UnknownSender(ref id)) if id == "U_stranger")
+        matches!(from_stranger, Err(WorkflowError::UnknownSender(ref id)) if id == "simulator:U_stranger")
     );
-    // The stranger is told their own channel id (how real LINE ids get bound).
-    assert!(h.outbound_texts("U_stranger").await[0].contains("U_stranger"));
+    // The stranger is told who they are on the channel they wrote from: that is what
+    // an administrator needs to bind the account to an employee.
+    let hint = h.outbound_texts("U_stranger").await.remove(0);
+    assert!(
+        hint.contains("通道：simulator") && hint.contains("使用者 ID：U_stranger"),
+        "{hint}"
+    );
 
     assert!(h.all_tasks().await.is_empty());
     assert!(
@@ -1145,7 +1191,10 @@ async fn instruction_without_a_resolvable_assignee_is_bounced_back_to_the_boss()
     let (h, _llm) = Harness::scripted(StaffScript::Diligent).await;
 
     let result = h
-        .send(NormalizedEvent::text(BOSS, "幫我確認一下大安科技的報價"))
+        .send(NormalizedEvent::text(
+            sim(BOSS),
+            "幫我確認一下大安科技的報價",
+        ))
         .await;
     assert!(matches!(
         result,
@@ -1160,7 +1209,9 @@ async fn instruction_without_a_resolvable_assignee_is_bounced_back_to_the_boss()
         .any(|r| r.action_type == "DISPATCH_FAILED"));
 
     // The boss is in the directory but cannot be their own assignee.
-    let self_assign = h.send(NormalizedEvent::text(BOSS, "陳總自己處理")).await;
+    let self_assign = h
+        .send(NormalizedEvent::text(sim(BOSS), "陳總自己處理"))
+        .await;
     assert!(matches!(
         self_assign,
         Err(WorkflowError::Dispatch(AgentError::AssigneeNotFound { .. }))
@@ -1170,7 +1221,7 @@ async fn instruction_without_a_resolvable_assignee_is_bounced_back_to_the_boss()
     // reports: that is ambiguous, not a coin flip.
     let ambiguous = h
         .send(NormalizedEvent::text(
-            BOSS,
+            sim(BOSS),
             "大家注意，小明和美玲一起確認大安科技的報價",
         ))
         .await;
@@ -1201,13 +1252,17 @@ async fn directory_fallback_resolves_an_alias_the_model_missed() {
 async fn managers_can_only_delegate_inside_their_own_reporting_line() {
     const TWO_TEAMS: &str = r#"
 employees:
-  - { employee_id: emp_boss, name: 陳總經理, role: Executive, department: 總經理室, line_user_id: sim_boss }
-  - { employee_id: mgr_a, name: 甲經理, role: Manager, department: 業務一部, manager_id: emp_boss, line_user_id: sim_mgr_a }
-  - { employee_id: mgr_b, name: 乙經理, role: Manager, department: 業務二部, manager_id: emp_boss, line_user_id: sim_mgr_b }
+  - { employee_id: emp_boss, name: 陳總經理, role: Executive, department: 總經理室,
+      channel_identities: { simulator: sim_boss } }
+  - { employee_id: mgr_a, name: 甲經理, role: Manager, department: 業務一部, manager_id: emp_boss,
+      channel_identities: { simulator: sim_mgr_a } }
+  - { employee_id: mgr_b, name: 乙經理, role: Manager, department: 業務二部, manager_id: emp_boss,
+      channel_identities: { simulator: sim_mgr_b } }
   - { employee_id: staff_a, name: 王小明, aliases: [小明], role: Staff, department: 業務一部, manager_id: mgr_a,
-      line_user_id: sim_ming, allowed_tools: [query_crm_quotes, check_calendar, create_calendar_meeting] }
+      channel_identities: { simulator: sim_ming },
+      allowed_tools: [query_crm_quotes, check_calendar, create_calendar_meeting] }
   - { employee_id: staff_b, name: 林美玲, aliases: [美玲], role: Staff, department: 業務二部, manager_id: mgr_b,
-      line_user_id: sim_lin, allowed_tools: [query_contract_templates] }
+      channel_identities: { simulator: sim_lin }, allowed_tools: [query_contract_templates] }
 "#;
     let h = Harness::build_with_org(
         test_config("sqlite::memory:", &[]),
@@ -1219,7 +1274,7 @@ employees:
     // 甲經理 → 美玲 (who reports to 乙經理): refused, by name and by raw employee id.
     for instruction in ["請美玲整理合約範本", "請 staff_b 整理合約範本"] {
         let cross_team = h
-            .send(NormalizedEvent::text("sim_mgr_a", instruction))
+            .send(NormalizedEvent::text(sim("sim_mgr_a"), instruction))
             .await;
         match cross_team {
             Err(WorkflowError::Dispatch(AgentError::NotInReportingLine {
@@ -1239,7 +1294,7 @@ employees:
 
     // 甲經理 → 小明 (own report) works; the executive can reach two levels down.
     let outcome = h
-        .send(NormalizedEvent::text("sim_mgr_a", "請小明整理報價"))
+        .send(NormalizedEvent::text(sim("sim_mgr_a"), "請小明整理報價"))
         .await
         .expect("own report");
     let EventOutcome::AwaitingApproval { task_id } = outcome else {
@@ -1251,7 +1306,7 @@ employees:
         ("mgr_a", "staff_a")
     );
     assert!(matches!(
-        h.send(NormalizedEvent::text(BOSS, "請美玲整理合約範本"))
+        h.send(NormalizedEvent::text(sim(BOSS), "請美玲整理合約範本"))
             .await,
         Ok(EventOutcome::AwaitingApproval { .. })
     ));
@@ -1270,7 +1325,7 @@ async fn voice_instruction_is_transcribed_audited_and_dispatched() {
         .await;
 
     let outcome = h
-        .send(NormalizedEvent::audio(BOSS, "5551234"))
+        .send(NormalizedEvent::audio(sim(BOSS), "5551234"))
         .await
         .expect("audio");
     let EventOutcome::AwaitingApproval { task_id } = outcome else {
@@ -1305,12 +1360,12 @@ async fn voice_instruction_is_transcribed_audited_and_dispatched() {
     );
 
     // Missing audio content fails cleanly and creates nothing.
-    let missing = h.send(NormalizedEvent::audio(BOSS, "404")).await;
+    let missing = h.send(NormalizedEvent::audio(sim(BOSS), "404")).await;
     assert!(matches!(missing, Err(WorkflowError::Audio(_))));
     assert_eq!(h.all_tasks().await.len(), 1);
     // Staff cannot use voice to delegate either — refused before any transcription.
     assert!(h
-        .send(NormalizedEvent::audio(MING, "5551234"))
+        .send(NormalizedEvent::audio(sim(MING), "5551234"))
         .await
         .is_err());
     assert_eq!(llm.transcriptions.lock().expect("lock").len(), 1);
@@ -1321,7 +1376,7 @@ async fn prep_loop_is_bounded_and_a_runaway_model_fails_the_task() {
     let (h, llm) = Harness::scripted(StaffScript::NeverFinishes).await;
 
     let outcome = h
-        .send(NormalizedEvent::text(BOSS, INSTRUCTION))
+        .send(NormalizedEvent::text(sim(BOSS), INSTRUCTION))
         .await
         .expect("handled");
     let EventOutcome::Failed { task_id, .. } = outcome else {
@@ -1355,7 +1410,7 @@ async fn prep_loop_is_bounded_and_a_runaway_model_fails_the_task() {
 
     // A failed task cannot be approved.
     assert!(matches!(
-        h.decide(MING, PostbackAction::Approve, &task_id).await,
+        h.decide(MING, ApprovalDecision::Approve, &task_id).await,
         Err(WorkflowError::NotAwaitingApproval {
             status: TaskStatus::Failed,
             ..
@@ -1384,7 +1439,7 @@ async fn report_still_reaches_the_boss_when_the_summary_model_is_down() {
     let task_id = h.dispatch(INSTRUCTION).await;
 
     assert_eq!(
-        h.decide(MING, PostbackAction::Approve, &task_id)
+        h.decide(MING, ApprovalDecision::Approve, &task_id)
             .await
             .expect("approve"),
         EventOutcome::Completed {
@@ -1467,10 +1522,15 @@ async fn approval_survives_a_process_restart() {
     let task = h.task(&task_id).await;
     assert_eq!(task.status, TaskStatus::AwaitingApproval);
     assert_eq!(task.proposed_actions.len(), 1);
-
-    // The postback resumes purely from SQLite and executes the stored proposal.
     assert_eq!(
-        h.decide(MING, PostbackAction::Approve, &task_id)
+        task.reply_to,
+        Some(sim(BOSS)),
+        "where to send the report is part of the durable task"
+    );
+
+    // The decision resumes purely from SQLite and executes the stored proposal.
+    assert_eq!(
+        h.decide(MING, ApprovalDecision::Approve, &task_id)
             .await
             .expect("approve"),
         EventOutcome::Completed {
@@ -1545,7 +1605,7 @@ async fn tasks_interrupted_mid_flight_are_closed_on_startup() {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP surface: dashboard, simulator API, LINE webhook
+// HTTP surface: dashboard, simulator API
 // ---------------------------------------------------------------------------
 
 async fn get(app: &Router, uri: &str) -> (StatusCode, String) {
@@ -1572,12 +1632,12 @@ async fn get_json(app: &Router, uri: &str) -> Value {
     serde_json::from_str(&body).expect("json body")
 }
 
-async fn post(
+async fn post_raw(
     app: &Router,
     uri: &str,
     headers: &[(&str, &str)],
     body: impl Into<Body>,
-) -> (StatusCode, Value) {
+) -> (StatusCode, String) {
     let mut request = Request::builder().method("POST").uri(uri);
     for (name, value) in headers {
         request = request.header(*name, *value);
@@ -1591,10 +1651,32 @@ async fn post(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn post(
+    app: &Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let (status, body) = post_raw(app, uri, headers, body).await;
+    (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+/// Poll until `check` holds. Webhooks return before the workflow has run.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..500 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
 }
 
 async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -1638,11 +1720,19 @@ async fn simulator_http_flow_runs_the_same_pipeline_with_the_offline_llm() {
 
     let meta = get_json(&app, "/api/meta").await;
     assert_eq!(meta["mode"], "simulator");
+    assert_eq!(
+        meta["channels"],
+        json!([{ "id": "simulator", "webhook": false, "simulator": true }])
+    );
     assert_eq!(meta["simulator_input_enabled"], true);
     assert_eq!(meta["models"]["staff"], STAFF_MODEL);
     let org = get_json(&app, "/api/org").await;
     assert_eq!(org.as_array().map(Vec::len), Some(3));
     assert_eq!(org[1]["name"], "王小明");
+    assert_eq!(
+        org[1]["channel_identities"],
+        json!({ "simulator": "sim_ming" })
+    );
     assert_eq!(org[2]["allowed_tools"], json!(["query_contract_templates"]));
     let tools = get_json(&app, "/api/tools").await;
     let risk: Vec<(&str, &str)> = tools
@@ -1696,11 +1786,12 @@ async fn simulator_http_flow_runs_the_same_pipeline_with_the_offline_llm() {
     let messages = get_json(&app, "/api/simulator/messages").await;
     let feed = messages.as_array().expect("array");
     assert_eq!(feed[0]["direction"], "inbound");
+    assert_eq!(feed[0]["channel"], "simulator");
     assert_eq!(feed[0]["employee_id"], "emp_boss");
     assert_eq!(feed[0]["text"], INSTRUCTION);
     let card = feed
         .iter()
-        .find(|m| m["kind"] == "flex" && m["employee_id"] == "emp_ming")
+        .find(|m| m["kind"] == "card" && m["employee_id"] == "emp_ming")
         .expect("approval card in the feed");
     let approve_data = flex_postbacks(&card["flex"])[0].clone();
     assert_eq!(approve_data, format!("action=approve&task_id={task_id}"));
@@ -1728,7 +1819,7 @@ async fn simulator_http_flow_runs_the_same_pipeline_with_the_offline_llm() {
     for _ in 0..200 {
         let feed = get_json(&app, "/api/simulator/messages").await;
         boss_has_report = feed.as_array().expect("array").iter().any(|m| {
-            m["kind"] == "flex" && m["employee_id"] == "emp_boss" && m["direction"] == "outbound"
+            m["kind"] == "card" && m["employee_id"] == "emp_boss" && m["direction"] == "outbound"
         });
         if boss_has_report {
             break;
@@ -1796,9 +1887,14 @@ async fn simulator_http_flow_runs_the_same_pipeline_with_the_offline_llm() {
         );
     }
 
-    // No LINE credentials: the webhook is not available at all.
-    let (status, _) = post(&app, "/webhook/line", &[("x-line-signature", "x")], "{}").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // No external channel is connected, so no webhook exists: not for a platform this
+    // build has an adapter for, not for the simulator, not for anything else.
+    for channel in ["line", "simulator", "anything"] {
+        let uri = format!("/webhook/{channel}");
+        let (status, error) = post(&app, &uri, &[("x-line-signature", "x")], "{}").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert_eq!(error["error"]["code"], "not_found");
+    }
 }
 
 #[tokio::test]
@@ -1821,24 +1917,156 @@ async fn offline_demo_shows_permission_isolation_for_legal() {
         .any(|r| r.action_type == "PERMISSION_DENIED" && r.actor_id == "emp_lin"));
 }
 
+// ---------------------------------------------------------------------------
+// Channels: the real LINE adapter, end to end
+// ---------------------------------------------------------------------------
+
+const LINE_SECRET: &str = "test-channel-secret";
+const LINE_TOKEN: &str = "test-access-token";
+const LINE_BOSS: &str = "Uboss000000000000000000000000001";
+const LINE_MING: &str = "Uming000000000000000000000000001";
+const LINE_LIN: &str = "Ulin0000000000000000000000000001";
+
+/// A local stand-in for the LINE platform API. The real `LineChannelAdapter` is
+/// pointed at it, so what it records is exactly what LINE would have received.
+struct LineApiStub {
+    base_url: String,
+    pushes: Arc<Mutex<Vec<Value>>>,
+    authorizations: Arc<Mutex<Vec<String>>>,
+}
+
+impl LineApiStub {
+    async fn start() -> Self {
+        let pushes: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let authorizations: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (recorded_pushes, recorded_auth) = (pushes.clone(), authorizations.clone());
+        let api = Router::new().route(
+            "/v2/bot/message/push",
+            routing::post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let (pushes, auth) = (recorded_pushes.clone(), recorded_auth.clone());
+                async move {
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    auth.lock().expect("lock").push(authorization);
+                    pushes.lock().expect("lock").push(body);
+                    Json(json!({}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        tokio::spawn(async move {
+            axum::serve(listener, api).await.expect("stub serves");
+        });
+        Self {
+            base_url,
+            pushes,
+            authorizations,
+        }
+    }
+
+    /// The real adapter, talking to this stub instead of api.line.me.
+    fn adapter(&self) -> Arc<LineChannelAdapter> {
+        Arc::new(
+            LineChannelAdapter::new(LINE_SECRET, LINE_TOKEN)
+                .expect("adapter")
+                .with_endpoints(self.base_url.clone(), self.base_url.clone()),
+        )
+    }
+
+    /// Every push request body, in arrival order.
+    fn pushes(&self) -> Vec<Value> {
+        self.pushes.lock().expect("lock").clone()
+    }
+
+    /// The messages pushed to one LINE user, in order.
+    fn pushed_to(&self, user_id: &str) -> Vec<Value> {
+        self.pushes()
+            .into_iter()
+            .filter(|push| push["to"] == user_id)
+            .map(|push| push["messages"][0].clone())
+            .collect()
+    }
+
+    async fn wait_for_pushes(&self, count: usize) -> Vec<Value> {
+        eventually(&format!("{count} LINE pushes"), || async {
+            self.pushes().len() >= count
+        })
+        .await;
+        self.pushes()
+    }
+}
+
+fn line_text_event(user_id: &str, text: &str) -> String {
+    json!({
+        "destination": "Ubot",
+        "events": [{
+            "type": "message",
+            "source": { "type": "user", "userId": user_id },
+            "message": { "type": "text", "id": "1", "text": text }
+        }]
+    })
+    .to_string()
+}
+
+fn line_postback_event(user_id: &str, data: &str) -> String {
+    json!({
+        "destination": "Ubot",
+        "events": [{
+            "type": "postback",
+            "source": { "type": "user", "userId": user_id },
+            "postback": { "data": data }
+        }]
+    })
+    .to_string()
+}
+
+/// Deliver a webhook the way LINE does: raw body plus its HMAC signature.
+async fn post_line_webhook(app: &Router, line: &LineChannelAdapter, body: String) -> StatusCode {
+    let signature = line.sign(body.as_bytes()).expect("signature");
+    let (status, _) = post(
+        app,
+        "/webhook/line",
+        &[("x-line-signature", &signature)],
+        body,
+    )
+    .await;
+    status
+}
+
 #[tokio::test]
-async fn line_webhook_requires_a_valid_signature_and_feeds_the_same_engine() {
-    let config = test_config(
-        "sqlite::memory:",
+async fn line_adapter_carries_the_whole_flow_between_its_webhook_and_push_api() {
+    let stub = LineApiStub::start().await;
+    let line = stub.adapter();
+    // Boss and 小明 have bound their LINE accounts; 美玲 has not.
+    let h = Harness::build_with_channels(
+        test_config("sqlite::memory:", &[]),
+        Arc::new(MockLlmClient::new(StaffScript::Diligent)),
+        DEFAULT_ORG_DIRECTORY_YAML,
         &[
-            ("LINE_CHANNEL_SECRET", "test-channel-secret"),
-            ("LINE_CHANNEL_ACCESS_TOKEN", "test-access-token"),
+            ("BOSS_LINE_USER_ID", LINE_BOSS),
+            ("STAFF_MING_LINE_USER_ID", LINE_MING),
         ],
-    );
-    let h = Harness::build(config, Arc::new(MockLlmClient::new(StaffScript::Diligent))).await;
+        vec![ChannelRegistration::with_webhook(line.clone())],
+    )
+    .await;
     let app = h.app();
-    let line = h.state.line.clone().expect("LINE adapter is configured");
 
     let meta = get_json(&app, "/api/meta").await;
-    assert_eq!(meta["mode"], "line");
+    assert_eq!(meta["mode"], "live");
+    assert_eq!(
+        meta["channels"],
+        json!([{ "id": "line", "webhook": true, "simulator": false }]),
+        "a real channel is connected, so the simulator channel is switched off"
+    );
     assert_eq!(meta["simulator_input_enabled"], false);
 
-    // With real LINE wired up, the impersonation endpoints are closed by default.
+    // With a real channel wired up, the impersonation endpoints are closed by default.
     let (status, error) = post_json(
         &app,
         "/api/simulator/text",
@@ -1848,20 +2076,9 @@ async fn line_webhook_requires_a_valid_signature_and_feeds_the_same_engine() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(error["error"]["code"], "forbidden");
 
-    // The demo roster still uses `sim_*` channel ids here, so outbound messages are
-    // mirrored to the feed and never pushed to the real LINE API from this test.
-    let body = json!({
-        "destination": "Ubot",
-        "events": [{
-            "type": "message",
-            "source": { "type": "user", "userId": BOSS },
-            "message": { "type": "text", "id": "1", "text": INSTRUCTION }
-        }]
-    })
-    .to_string();
+    // --- Authentication: missing, wrong, and body-mismatched signatures get 401 ---
+    let body = line_text_event(LINE_BOSS, INSTRUCTION);
     let signature = line.sign(body.as_bytes()).expect("signature");
-
-    // Missing, wrong, and body-mismatched signatures are all rejected with 401.
     let (status, _) = post(&app, "/webhook/line", &[], body.clone()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = post(
@@ -1885,40 +2102,534 @@ async fn line_webhook_requires_a_valid_signature_and_feeds_the_same_engine() {
         h.all_tasks().await.is_empty(),
         "rejected webhooks never reach the engine"
     );
-
     // LINE's "Verify" button: signed, empty event list.
-    let verify_body = r#"{"destination":"Ubot","events":[]}"#;
-    let verify_signature = line.sign(verify_body.as_bytes()).expect("signature");
-    let (status, _) = post(
-        &app,
-        "/webhook/line",
-        &[("x-line-signature", &verify_signature)],
-        verify_body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let verify = r#"{"destination":"Ubot","events":[]}"#.to_string();
+    assert_eq!(post_line_webhook(&app, &line, verify).await, StatusCode::OK);
+    assert!(stub.pushes().is_empty());
 
-    // A correctly signed event runs the normal pipeline.
-    let (status, _) = post(
-        &app,
-        "/webhook/line",
-        &[("x-line-signature", &signature)],
-        body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    // --- Boss instructs on LINE: ack to the boss, approval card to 小明, both pushed ---
+    assert_eq!(post_line_webhook(&app, &line, body).await, StatusCode::OK);
     let task = wait_for_status(&app, "AwaitingApproval").await;
+    let task_id = task["task_id"].as_str().expect("task id").to_string();
     assert_eq!(task["requester_id"], "emp_boss");
     assert_eq!(task["assignee_id"], "emp_ming");
-
-    // Live traffic is mirrored into the dashboard feed (inbound and outbound).
-    let feed = h.state.simulator.messages().await;
-    assert!(feed.iter().any(
-        |m| m.direction == MessageDirection::Inbound && m.text.as_deref() == Some(INSTRUCTION)
-    ));
-    assert!(
-        feed.iter()
-            .any(|m| m.direction == MessageDirection::Outbound
-                && m.kind == SimulatorMessageKind::Flex)
+    assert_eq!(
+        task["reply_to"],
+        json!({ "channel": "line", "user_id": LINE_BOSS })
     );
+
+    let pushes = stub.wait_for_pushes(2).await;
+    assert_eq!(pushes[0]["to"], LINE_BOSS);
+    assert_eq!(
+        pushes[0]["messages"],
+        json!([{ "type": "text", "text": ACK_TEXT }])
+    );
+    assert_eq!(pushes[1]["to"], LINE_MING);
+    let card = &pushes[1]["messages"][0];
+    assert_eq!(card["type"], "flex");
+    assert!(card["altText"]
+        .as_str()
+        .expect("altText")
+        .starts_with("【待核准】陳總經理交辦任務"));
+    assert_eq!(card["contents"]["type"], "bubble");
+    let buttons = flex_postbacks(&card["contents"]);
+    assert_eq!(
+        buttons,
+        vec![
+            format!("action=approve&task_id={task_id}"),
+            format!("action=reject&task_id={task_id}"),
+        ]
+    );
+
+    // --- 小明 taps the green button in LINE: the postback resumes the task ---
+    let approve = line_postback_event(LINE_MING, &buttons[0]);
+    assert_eq!(
+        post_line_webhook(&app, &line, approve).await,
+        StatusCode::OK
+    );
+    wait_for_status(&app, "Completed").await;
+    assert_eq!(h.mock_tools.meetings().await.len(), 1);
+
+    let pushes = stub.wait_for_pushes(4).await;
+    assert_eq!(
+        stub.pushed_to(LINE_MING)[1],
+        json!({ "type": "text", "text": "✅ 已核准並執行完成，結果已回報陳總經理。" })
+    );
+    let report = &stub.pushed_to(LINE_BOSS)[1];
+    assert_eq!(report["type"], "flex");
+    assert!(report["altText"]
+        .as_str()
+        .expect("altText")
+        .starts_with("【任務結案回報】王小明｜已完成"));
+    assert_eq!(pushes.len(), 4, "nothing else was pushed");
+    assert!(stub
+        .authorizations
+        .lock()
+        .expect("lock")
+        .iter()
+        .all(|authorization| authorization == &format!("Bearer {LINE_TOKEN}")));
+
+    // --- The dashboard mirrors the LINE conversation, mapped back to employees ---
+    let feed = get_json(&app, "/api/simulator/messages").await;
+    let feed = feed.as_array().expect("array");
+    assert!(feed.iter().all(|m| m["channel"] == "line"));
+    assert!(feed.iter().any(|m| m["direction"] == "inbound"
+        && m["employee_id"] == "emp_boss"
+        && m["text"] == INSTRUCTION));
+    assert!(feed.iter().any(|m| m["direction"] == "inbound"
+        && m["employee_id"] == "emp_ming"
+        && m["kind"] == "decision"));
+    assert!(feed.iter().any(|m| m["direction"] == "outbound"
+        && m["employee_id"] == "emp_ming"
+        && m["kind"] == "card"
+        && m["delivered"] == true));
+
+    // --- An assignee who is on no connected channel: say so, do not pretend ---
+    // 美玲 has no LINE account bound and the simulator is off, so there is nowhere to
+    // send her card. The task still parks durably; the boss is told on LINE.
+    let to_lin = line_text_event(LINE_BOSS, "請美玲整理合約範本");
+    assert_eq!(post_line_webhook(&app, &line, to_lin).await, StatusCode::OK);
+    eventually("the boss to be told the card was not delivered", || async {
+        stub.pushed_to(LINE_BOSS).iter().any(|m| {
+            m["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("未能送達林美玲"))
+        })
+    })
+    .await;
+    let lin_task = wait_for_status(&app, "AwaitingApproval").await;
+    assert_eq!(lin_task["assignee_id"], "emp_lin");
+    let trail = h
+        .trail(lin_task["task_id"].as_str().expect("task id"))
+        .await;
+    let requested = trail
+        .iter()
+        .find(|r| r.action_type == "APPROVAL_REQUESTED")
+        .expect("approval request is audited");
+    assert_eq!(requested.status, "ERROR");
+    assert_eq!(detail(requested)["card_delivered"], false);
+    assert_eq!(detail(requested)["channel"], Value::Null);
+    assert!(stub.pushes().iter().all(|push| push["to"] != LINE_LIN));
+
+    // --- A LINE account nobody has bound yet is told its id, on LINE ---
+    let stranger = line_text_event("Ustranger", "hello");
+    assert_eq!(
+        post_line_webhook(&app, &line, stranger).await,
+        StatusCode::OK
+    );
+    eventually("the stranger to get the binding hint", || async {
+        !stub.pushed_to("Ustranger").is_empty()
+    })
+    .await;
+    let hint = stub.pushed_to("Ustranger")[0]["text"]
+        .as_str()
+        .expect("text")
+        .to_string();
+    assert!(
+        hint.contains("通道：line") && hint.contains("使用者 ID：Ustranger"),
+        "{hint}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Channels: a second platform plugs in without touching core or agents
+// ---------------------------------------------------------------------------
+
+const TEAMCHAT_TOKEN: &str = "teamchat-shared-secret";
+
+/// A made-up messaging platform, defined entirely in this test file to prove that a
+/// new channel is an adapter and nothing else. It deliberately shares nothing with
+/// LINE: its own user ids, a shared-token header instead of an HMAC signature, its own
+/// inbound payload, its own card markup, a handshake that expects a body back, and
+/// structured button callbacks instead of an encoded string.
+#[derive(Default)]
+struct TeamChat {
+    sent: Mutex<Vec<(String, Value)>>,
+}
+
+impl TeamChat {
+    fn record(&self, user_id: &str, message: Value) {
+        self.sent
+            .lock()
+            .expect("lock")
+            .push((user_id.to_string(), message));
+    }
+
+    /// What this platform was asked to show one of its users, in order.
+    fn sent_to(&self, user_id: &str) -> Vec<Value> {
+        self.sent
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|(to, _)| to == user_id)
+            .map(|(_, message)| message.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl MessagingChannel for TeamChat {
+    fn id(&self) -> ChannelId {
+        ChannelId::new("teamchat")
+    }
+
+    async fn send_text(&self, user_id: &str, text: &str) -> Result<(), ChannelError> {
+        self.record(user_id, json!({ "kind": "plain", "body": text }));
+        Ok(())
+    }
+
+    async fn send_card(&self, user_id: &str, card: &OutboundCard) -> Result<(), ChannelError> {
+        let blocks = match card {
+            OutboundCard::Approval(card) => json!({
+                "kind": "blocks",
+                "title": format!("待核准：{}", card.objective),
+                "from": card.requester_name,
+                "lines": card.prep_findings,
+                "plan": card.proposed_actions.iter().map(|a| a.summary.clone()).collect::<Vec<_>>(),
+                "buttons": [
+                    { "label": ApprovalDecision::Approve.label_zh(),
+                      "callback": { "decision": "approve", "task": card.task_id } },
+                    { "label": ApprovalDecision::Reject.label_zh(),
+                      "callback": { "decision": "reject", "task": card.task_id } },
+                ],
+            }),
+            OutboundCard::CompletionReport(card) => json!({
+                "kind": "blocks",
+                "title": format!("結案：{}", card.objective),
+                "status": card.status.as_str(),
+                "by": card.assignee_name,
+                "summary": card.summary,
+                "buttons": [],
+            }),
+        };
+        self.record(user_id, blocks);
+        Ok(())
+    }
+    // No voice messages on this platform: `download_audio` keeps its default.
+}
+
+#[async_trait]
+impl WebhookReceiver for TeamChat {
+    async fn receive(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<WebhookOutcome, ChannelError> {
+        let token = headers
+            .get("x-teamchat-token")
+            .and_then(|value| value.to_str().ok());
+        if token != Some(TEAMCHAT_TOKEN) {
+            return Err(ChannelError::Unauthorized("bad x-teamchat-token".into()));
+        }
+        let payload: Value = serde_json::from_slice(body)
+            .map_err(|error| ChannelError::InvalidPayload(error.to_string()))?;
+
+        // Endpoint verification handshake: echo the challenge back.
+        if let Some(challenge) = payload["challenge"].as_str() {
+            return Ok(WebhookOutcome {
+                events: Vec::new(),
+                reply: Some(WebhookReply {
+                    content_type: "text/plain".to_string(),
+                    body: challenge.to_string(),
+                }),
+            });
+        }
+
+        let user = payload["user"]
+            .as_str()
+            .ok_or_else(|| ChannelError::InvalidPayload("missing user".into()))?;
+        let sender = self.address(user);
+        let event = if let Some(text) = payload["text"].as_str() {
+            NormalizedEvent::text(sender, text)
+        } else if let Some(callback) = payload.get("callback") {
+            let decision = match callback["decision"].as_str() {
+                Some("approve") => ApprovalDecision::Approve,
+                Some("reject") => ApprovalDecision::Reject,
+                other => {
+                    return Err(ChannelError::InvalidPayload(format!(
+                        "unknown decision {other:?}"
+                    )))
+                }
+            };
+            let task_id = callback["task"].as_str().unwrap_or_default();
+            NormalizedEvent::decision(sender, decision, task_id, None)
+        } else {
+            return Ok(WebhookOutcome::default()); // typing indicators, reactions, ...
+        };
+        Ok(WebhookOutcome::events(vec![event]))
+    }
+}
+
+async fn post_teamchat(app: &Router, payload: Value) -> (StatusCode, String) {
+    post_raw(
+        app,
+        "/webhook/teamchat",
+        &[("x-teamchat-token", TEAMCHAT_TOKEN)],
+        payload.to_string(),
+    )
+    .await
+}
+
+/// The boss and 美玲 are on both platforms, 小明 only on LINE.
+const MIXED_CHANNELS: &str = r#"
+employees:
+  - { employee_id: emp_boss, name: 陳總經理, aliases: [老闆], role: Executive, department: 總經理室,
+      channel_identities: { line: Uboss000000000000000000000000001, teamchat: tc-boss } }
+  - { employee_id: emp_ming, name: 王小明, aliases: [小明], role: Staff, department: 企業業務部,
+      manager_id: emp_boss,
+      channel_identities: { line: Uming000000000000000000000000001 },
+      allowed_tools: [query_crm_quotes, check_calendar, create_calendar_meeting] }
+  - { employee_id: emp_lin, name: 林美玲, aliases: [美玲], role: Staff, department: 法務部,
+      manager_id: emp_boss,
+      channel_identities: { line: Ulin0000000000000000000000000001, teamchat: tc-lin },
+      allowed_tools: [query_contract_templates] }
+"#;
+
+#[tokio::test]
+async fn a_second_platform_plugs_in_as_an_adapter_and_tasks_cross_channels() {
+    let stub = LineApiStub::start().await;
+    let line = stub.adapter();
+    let teamchat = Arc::new(TeamChat::default());
+    let h = Harness::build_with_channels(
+        test_config("sqlite::memory:", &[]),
+        Arc::new(MockLlmClient::new(StaffScript::Diligent)),
+        MIXED_CHANNELS,
+        &[],
+        // LINE is registered first, i.e. it is the default when nothing is preferred.
+        vec![
+            ChannelRegistration::with_webhook(line.clone()),
+            ChannelRegistration::with_webhook(teamchat.clone()),
+        ],
+    )
+    .await;
+    let app = h.app();
+
+    // Both channels are live, each behind the same generic webhook route.
+    assert_eq!(
+        get_json(&app, "/api/meta").await["channels"],
+        json!([
+            { "id": "line", "webhook": true, "simulator": false },
+            { "id": "teamchat", "webhook": true, "simulator": false },
+        ])
+    );
+
+    // --- The new platform's own webhook rules, enforced by its adapter alone ---
+    let (status, body) = post_teamchat(&app, json!({ "challenge": "abc123" })).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "abc123"),
+        "handshake echo"
+    );
+    let (status, _) = post(
+        &app,
+        "/webhook/teamchat",
+        &[("x-teamchat-token", "wrong")],
+        json!({ "user": "tc-boss", "text": INSTRUCTION }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // A LINE signature means nothing here, and a TeamChat token means nothing to LINE.
+    let line_signed = line_text_event(LINE_MING, "hi");
+    let signature = line.sign(line_signed.as_bytes()).expect("signature");
+    let (status, _) = post(
+        &app,
+        "/webhook/teamchat",
+        &[("x-line-signature", &signature)],
+        line_signed.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post(
+        &app,
+        "/webhook/line",
+        &[("x-teamchat-token", TEAMCHAT_TOKEN)],
+        line_signed,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = post(&app, "/webhook/pager", &[], "{}").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(h.all_tasks().await.is_empty());
+
+    // --- Boss instructs on TeamChat (he is on LINE too, but this is where he is
+    // talking); 小明 is only on LINE, so his card goes there ---
+    let (status, _) = post_teamchat(&app, json!({ "user": "tc-boss", "text": INSTRUCTION })).await;
+    assert_eq!(status, StatusCode::OK);
+    let task = wait_for_status(&app, "AwaitingApproval").await;
+    let task_id = task["task_id"].as_str().expect("task id").to_string();
+    assert_eq!(task["assignee_id"], "emp_ming");
+    assert_eq!(
+        task["reply_to"],
+        json!({ "channel": "teamchat", "user_id": "tc-boss" })
+    );
+    assert_eq!(
+        teamchat.sent_to("tc-boss"),
+        vec![json!({ "kind": "plain", "body": ACK_TEXT })]
+    );
+
+    let pushes = stub.wait_for_pushes(1).await;
+    assert_eq!(pushes[0]["to"], LINE_MING);
+    assert_eq!(
+        pushes[0]["messages"][0]["type"], "flex",
+        "rendered in LINE's markup"
+    );
+    let buttons = flex_postbacks(&pushes[0]["messages"][0]["contents"]);
+
+    // --- 小明 approves in LINE; the report goes back to the boss on TeamChat ---
+    let approve = line_postback_event(LINE_MING, &buttons[0]);
+    assert_eq!(
+        post_line_webhook(&app, &line, approve).await,
+        StatusCode::OK
+    );
+    wait_for_status(&app, "Completed").await;
+    assert_eq!(h.mock_tools.meetings().await.len(), 1);
+    eventually("the report to reach the boss on TeamChat", || async {
+        teamchat.sent_to("tc-boss").len() >= 2
+    })
+    .await;
+    let report = teamchat.sent_to("tc-boss").remove(1);
+    assert_eq!(report["kind"], "blocks", "rendered in TeamChat's markup");
+    assert_eq!(report["status"], "Completed");
+    assert_eq!(report["by"], "王小明");
+    assert!(report["title"]
+        .as_str()
+        .expect("title")
+        .starts_with("結案："));
+    // LINE only ever carried 小明's side of the conversation. The boss has a LINE
+    // account, and 小明 answered on LINE, yet the report followed the boss back to
+    // where he asked: the task's stored reply address, not a guess.
+    let pushes = stub.wait_for_pushes(2).await;
+    assert!(pushes.iter().all(|push| push["to"] == LINE_MING));
+    assert!(stub.pushed_to(LINE_BOSS).is_empty());
+    assert_eq!(
+        pushes[1]["messages"][0]["text"],
+        "✅ 已核准並執行完成，結果已回報陳總經理。"
+    );
+
+    let trail = h.trail(&task_id).await;
+    let channel_of = |action: &str| {
+        trail
+            .iter()
+            .find(|r| r.action_type == action)
+            .map(|r| detail(r)["channel"].clone())
+    };
+    assert_eq!(channel_of("INSTRUCTION_RECEIVED"), Some(json!("teamchat")));
+    assert_eq!(channel_of("APPROVAL_REQUESTED"), Some(json!("line")));
+    assert_eq!(channel_of("REPORT_DELIVERED"), Some(json!("teamchat")));
+
+    // --- 美玲 is on both: she is reached on the channel the boss is using ---
+    let (status, _) = post_teamchat(
+        &app,
+        json!({ "user": "tc-boss", "text": "請美玲整理合約範本" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let lin_task = wait_for_status(&app, "AwaitingApproval").await;
+    let lin_task_id = lin_task["task_id"].as_str().expect("task id").to_string();
+    assert_eq!(lin_task["assignee_id"], "emp_lin");
+    eventually("美玲's approval card on TeamChat", || async {
+        !teamchat.sent_to("tc-lin").is_empty()
+    })
+    .await;
+    let lin_card = teamchat.sent_to("tc-lin").remove(0);
+    assert_eq!(lin_card["from"], "陳總經理");
+    assert_eq!(
+        lin_card["buttons"][0]["callback"],
+        json!({ "decision": "approve", "task": lin_task_id })
+    );
+    assert!(
+        stub.pushes().iter().all(|push| push["to"] != LINE_LIN),
+        "LINE is first in the registry, but the requester's channel is preferred"
+    );
+
+    // An id is only meaningful on its own channel: 美玲's *LINE* id arriving through
+    // TeamChat is a stranger, not 美玲, and decides nothing.
+    let (status, _) = post_teamchat(
+        &app,
+        json!({ "user": LINE_LIN, "callback": { "decision": "approve", "task": lin_task_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    eventually("the impersonation attempt to be audited", || async {
+        h.all_audit().await.iter().any(|r| {
+            r.action_type == "UNKNOWN_SENDER" && r.actor_id == format!("teamchat:{LINE_LIN}")
+        })
+    })
+    .await;
+    assert_eq!(
+        h.task(&lin_task_id).await.status,
+        TaskStatus::AwaitingApproval
+    );
+
+    // She approves through TeamChat's structured callback (no encoded string involved).
+    let (status, _) = post_teamchat(
+        &app,
+        json!({ "user": "tc-lin", "callback": { "decision": "approve", "task": lin_task_id } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    eventually("美玲's task to complete", || async {
+        h.task(&lin_task_id).await.status == TaskStatus::Completed
+    })
+    .await;
+    eventually("the second report on TeamChat", || async {
+        teamchat.sent_to("tc-boss").len() >= 4 // ack + report, twice
+    })
+    .await;
+
+    // --- One transcript across channels, each line mapped back to an employee ---
+    let feed = get_json(&app, "/api/simulator/messages").await;
+    let seen: HashSet<(String, String)> = feed
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|m| {
+            Some((
+                m["channel"].as_str()?.to_string(),
+                m["employee_id"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let expected: HashSet<(String, String)> = [
+        ("teamchat", "emp_boss"),
+        ("line", "emp_ming"),
+        ("teamchat", "emp_lin"),
+    ]
+    .into_iter()
+    .map(|(channel, employee)| (channel.to_string(), employee.to_string()))
+    .collect();
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn an_adapter_delivers_structured_decisions_without_the_string_encoding() {
+    // Unit-level check of the fake platform's inbound mapping: what reaches the core is
+    // the same `NormalizedEvent` shape LINE's postbacks are reduced to.
+    let teamchat = TeamChat::default();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-teamchat-token",
+        TEAMCHAT_TOKEN.parse().expect("header value"),
+    );
+    let body = json!({ "user": "tc-lin", "callback": { "decision": "reject", "task": "t-1" } })
+        .to_string();
+    let outcome = teamchat
+        .receive(&headers, body.as_bytes())
+        .await
+        .expect("accepted");
+    assert_eq!(
+        outcome.events,
+        vec![NormalizedEvent {
+            sender: ChannelAddress::new("teamchat", "tc-lin"),
+            payload: EventPayload::Decision {
+                decision: ApprovalDecision::Reject,
+                task_id: "t-1".into(),
+                comment: None,
+            },
+        }]
+    );
+    assert!(matches!(
+        teamchat.download_audio("m1").await,
+        Err(ChannelError::Unsupported(_))
+    ));
 }

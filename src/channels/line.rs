@@ -1,12 +1,21 @@
 //! LINE Messaging API adapter, implemented directly on `reqwest` (no third-party SDK).
 //!
-//! * Inbound: verify `X-Line-Signature` (HMAC-SHA256 over the raw body, base64) and
-//!   reduce webhook events to channel-agnostic [`NormalizedEvent`]s.
-//! * Outbound: push text / Flex messages, download voice message content.
+//! * Inbound ([`WebhookReceiver`]): verify `X-Line-Signature` (HMAC-SHA256 over the raw
+//!   body, base64) and reduce webhook events to channel-agnostic [`NormalizedEvent`]s.
+//! * Outbound ([`MessagingChannel`]): push text / Flex messages, download voice
+//!   message content.
+//!
+//! Everything LINE-shaped stops at this file and `flex_templates`: the `userId`
+//! format, the channel secret and access token, the signature header, Flex markup,
+//! postback buttons, message limits. The core only ever sees
+//! `ChannelAddress { channel: "line", user_id }` and semantic cards. The same goes for
+//! anything added later: if this adapter starts using reply tokens (cheaper than push
+//! while a token is fresh), the token cache lives here and the engine never knows.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::http::HeaderMap;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -14,10 +23,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::Sha256;
 
-use super::base::{ChannelError, MessagingChannel, OutboundCard};
+use super::base::{ChannelError, MessagingChannel, OutboundCard, WebhookOutcome, WebhookReceiver};
 use super::flex_templates;
-use crate::core::schemas::NormalizedEvent;
+use crate::core::schemas::{ChannelId, NormalizedEvent};
 
+/// Channel id of this adapter: the key under `channel_identities` in the org directory
+/// and the last segment of the webhook URL (`/webhook/line`).
+pub const LINE_CHANNEL_ID: &str = "line";
 pub const LINE_API_BASE: &str = "https://api.line.me";
 pub const LINE_DATA_API_BASE: &str = "https://api-data.line.me";
 pub const SIGNATURE_HEADER: &str = "x-line-signature";
@@ -114,17 +126,18 @@ impl LineChannelAdapter {
                 event_type = %event.kind,
                 "LINE webhook event received (copy this userId into .env to bind an employee)"
             );
+            let sender = self.address(&user_id);
 
             match (event.kind.as_str(), event.message, event.postback) {
                 ("message", Some(message), _) => match (message.kind.as_str(), message.text) {
-                    ("text", Some(text)) => events.push(NormalizedEvent::text(user_id, text)),
-                    ("audio", _) => events.push(NormalizedEvent::audio(user_id, message.id)),
+                    ("text", Some(text)) => events.push(NormalizedEvent::text(sender, text)),
+                    ("audio", _) => events.push(NormalizedEvent::audio(sender, message.id)),
                     (other, _) => {
                         tracing::debug!(message_type = other, "unsupported LINE message type")
                     }
                 },
                 ("postback", _, Some(postback)) => {
-                    match NormalizedEvent::from_postback_data(user_id, &postback.data) {
+                    match NormalizedEvent::from_decision_data(sender, &postback.data) {
                         Ok(event) => events.push(event),
                         Err(error) => tracing::warn!(%error, "ignoring unrecognised postback"),
                     }
@@ -201,9 +214,31 @@ struct WebhookPostback {
 }
 
 #[async_trait]
+impl WebhookReceiver for LineChannelAdapter {
+    /// The signature is checked against the raw body bytes before anything is parsed;
+    /// unsigned or tampered requests never produce an event.
+    async fn receive(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> Result<WebhookOutcome, ChannelError> {
+        let signature = headers
+            .get(SIGNATURE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| ChannelError::Unauthorized("missing X-Line-Signature header".into()))?;
+        if !self.verify_signature(body, signature) {
+            return Err(ChannelError::Unauthorized(
+                "invalid X-Line-Signature".into(),
+            ));
+        }
+        Ok(WebhookOutcome::events(self.parse_webhook(body)?))
+    }
+}
+
+#[async_trait]
 impl MessagingChannel for LineChannelAdapter {
-    fn name(&self) -> &str {
-        "line"
+    fn id(&self) -> ChannelId {
+        ChannelId::new(LINE_CHANNEL_ID)
     }
 
     async fn send_text(&self, user_id: &str, text: &str) -> Result<(), ChannelError> {
@@ -214,7 +249,7 @@ impl MessagingChannel for LineChannelAdapter {
         .await
     }
 
-    async fn send_flex_card(&self, user_id: &str, card: &OutboundCard) -> Result<(), ChannelError> {
+    async fn send_card(&self, user_id: &str, card: &OutboundCard) -> Result<(), ChannelError> {
         self.push(
             user_id,
             json!({
@@ -255,7 +290,11 @@ impl MessagingChannel for LineChannelAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::schemas::{EventPayload, PostbackAction};
+    use crate::core::schemas::{ApprovalDecision, ChannelAddress, EventPayload};
+
+    fn line_user(user_id: &str) -> ChannelAddress {
+        ChannelAddress::new("line", user_id)
+    }
 
     fn adapter() -> LineChannelAdapter {
         LineChannelAdapter::new("test-channel-secret", "test-token").expect("client builds")
@@ -306,17 +345,75 @@ mod tests {
 
         let events = adapter().parse_webhook(body.as_bytes()).expect("parses");
         assert_eq!(events.len(), 3, "unsupported events are skipped");
-        assert_eq!(events[0], NormalizedEvent::text("Uboss", "請小明確認報價"));
-        assert_eq!(events[1], NormalizedEvent::audio("Uboss", "200"));
+        assert_eq!(
+            events[0],
+            NormalizedEvent::text(line_user("Uboss"), "請小明確認報價")
+        );
+        assert_eq!(events[1], NormalizedEvent::audio(line_user("Uboss"), "200"));
         assert_eq!(
             events[2].payload,
-            EventPayload::Postback {
-                action: PostbackAction::Approve,
+            EventPayload::Decision {
+                decision: ApprovalDecision::Approve,
                 task_id: "task-9".into(),
                 comment: None
             }
         );
-        assert_eq!(events[2].sender_channel_id, "Uming");
+        assert_eq!(events[2].sender, line_user("Uming"));
+    }
+
+    fn signed_headers(adapter: &LineChannelAdapter, body: &[u8]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let signature = adapter.sign(body).expect("signs");
+        headers.insert(SIGNATURE_HEADER, signature.parse().expect("header value"));
+        headers
+    }
+
+    #[tokio::test]
+    async fn webhook_receiver_authenticates_before_parsing() {
+        let adapter = adapter();
+        let body = json!({
+            "destination": "Ubot",
+            "events": [
+                { "type": "message", "source": { "type": "user", "userId": "Uboss" },
+                  "message": { "type": "text", "id": "100", "text": "請小明確認報價" } }
+            ]
+        })
+        .to_string();
+        let body = body.as_bytes();
+
+        let outcome = adapter
+            .receive(&signed_headers(&adapter, body), body)
+            .await
+            .expect("accepted");
+        assert_eq!(outcome.reply, None, "LINE only needs an empty 200");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].sender, line_user("Uboss"));
+
+        // No header, a wrong signature, or a signature for a different body: rejected
+        // as unauthenticated, whatever the body says.
+        assert!(matches!(
+            adapter.receive(&HeaderMap::new(), body).await,
+            Err(ChannelError::Unauthorized(_))
+        ));
+        let mut forged = HeaderMap::new();
+        forged.insert(SIGNATURE_HEADER, "AAAA".parse().expect("header value"));
+        assert!(matches!(
+            adapter.receive(&forged, body).await,
+            Err(ChannelError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            adapter
+                .receive(&signed_headers(&adapter, b"other body"), body)
+                .await,
+            Err(ChannelError::Unauthorized(_))
+        ));
+        // Authentic but not something this adapter can read.
+        assert!(matches!(
+            adapter
+                .receive(&signed_headers(&adapter, b"not json"), b"not json")
+                .await,
+            Err(ChannelError::InvalidPayload(_))
+        ));
     }
 
     #[test]

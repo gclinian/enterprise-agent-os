@@ -1,17 +1,21 @@
 //! Identity & org structure port (`OrgDirectory`) and its YAML adapter.
 //!
-//! Agents ask this port three questions: "who is this channel user?", "who did the boss
-//! mean by 小明?", and "may A delegate to B?". Swapping the YAML file for Okta/OpenFGA is
-//! a new adapter behind the same trait.
+//! Agents ask this port three questions: "who is behind this channel address?", "who
+//! did the boss mean by 小明?", and "may A delegate to B?". Swapping the YAML file for
+//! Okta/OpenFGA is a new adapter behind the same trait.
+//!
+//! The directory is also where a person's identities on the various messaging channels
+//! are bound to one employee record, which is what lets the same person be reached (and
+//! recognised) on whichever channel is connected.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use thiserror::Error;
 
-use super::schemas::EmployeeProfile;
+use super::schemas::{ChannelAddress, ChannelId, EmployeeProfile};
 
 /// The roster compiled into the binary, used when no directory file is found on disk.
 pub const DEFAULT_ORG_DIRECTORY_YAML: &str = include_str!("../../config/org_directory.yaml");
@@ -38,10 +42,11 @@ pub trait OrgDirectory: Send + Sync {
 
     async fn get_employee(&self, employee_id: &str) -> Result<Option<EmployeeProfile>, OrgError>;
 
-    /// Map a channel identity (LINE `userId`) to an employee.
-    async fn find_by_channel_user_id(
+    /// Map a channel address (a user id on one specific channel) to an employee. The
+    /// same user id on a different channel is a different address.
+    async fn find_by_channel_address(
         &self,
-        channel_user_id: &str,
+        address: &ChannelAddress,
     ) -> Result<Option<EmployeeProfile>, OrgError>;
 
     /// Resolve a name or alias as a human would say it ("小明", "王小明", "ming").
@@ -114,14 +119,24 @@ impl YamlOrgDirectory {
     ) -> Result<Self, OrgError> {
         let mut file: OrgFile = serde_yaml::from_str(yaml)?;
         for employee in &mut file.employees {
-            employee.line_user_id = expand_placeholders(&employee.line_user_id, &env)?;
+            // `${VAR:-}` resolving to nothing means "not bound on this channel yet":
+            // the entry is dropped rather than kept as an empty id.
+            let mut bound = BTreeMap::new();
+            for (channel, template) in &employee.channel_identities {
+                let user_id = expand_placeholders(template, &env)?;
+                let user_id = user_id.trim();
+                if !user_id.is_empty() {
+                    bound.insert(channel.clone(), user_id.to_string());
+                }
+            }
+            employee.channel_identities = bound;
         }
         Self::from_employees(file.employees)
     }
 
     pub fn from_employees(employees: Vec<EmployeeProfile>) -> Result<Self, OrgError> {
         let mut ids = HashSet::new();
-        let mut channel_ids = HashSet::new();
+        let mut addresses: HashSet<(&ChannelId, &str)> = HashSet::new();
         for employee in &employees {
             if employee.employee_id.trim().is_empty() {
                 return Err(OrgError::Invalid("employee_id must not be empty".into()));
@@ -132,17 +147,20 @@ impl YamlOrgDirectory {
                     employee.employee_id
                 )));
             }
-            if employee.line_user_id.trim().is_empty() {
-                return Err(OrgError::Invalid(format!(
-                    "employee `{}` has an empty line_user_id",
-                    employee.employee_id
-                )));
-            }
-            if !channel_ids.insert(employee.line_user_id.as_str()) {
-                return Err(OrgError::Invalid(format!(
-                    "line_user_id `{}` is assigned to more than one employee",
-                    employee.line_user_id
-                )));
+            for (channel, user_id) in &employee.channel_identities {
+                if channel.is_empty() || user_id.trim().is_empty() {
+                    return Err(OrgError::Invalid(format!(
+                        "employee `{}` has an empty channel name or user id in channel_identities",
+                        employee.employee_id
+                    )));
+                }
+                // One address, one person: otherwise an inbound message could not be
+                // attributed. The same id on two different channels is fine.
+                if !addresses.insert((channel, user_id.as_str())) {
+                    return Err(OrgError::Invalid(format!(
+                        "`{user_id}` on channel `{channel}` is assigned to more than one employee"
+                    )));
+                }
             }
         }
         for employee in &employees {
@@ -164,7 +182,7 @@ impl YamlOrgDirectory {
 }
 
 /// Expand `${VAR}` and `${VAR:-default}`. Like the shell's `:-`, an empty value counts
-/// as unset, so a blank `BOSS_LINE_USER_ID=` line in `.env` still falls back.
+/// as unset, so a blank `SOME_USER_ID=` line in `.env` still falls back.
 fn expand_placeholders(
     input: &str,
     env: &impl Fn(&str) -> Option<String>,
@@ -218,14 +236,14 @@ impl OrgDirectory for YamlOrgDirectory {
             .cloned())
     }
 
-    async fn find_by_channel_user_id(
+    async fn find_by_channel_address(
         &self,
-        channel_user_id: &str,
+        address: &ChannelAddress,
     ) -> Result<Option<EmployeeProfile>, OrgError> {
         Ok(self
             .employees
             .iter()
-            .find(|e| e.line_user_id == channel_user_id)
+            .find(|e| e.owns_address(address))
             .cloned())
     }
 
@@ -307,7 +325,12 @@ mod tests {
             .expect("boss");
         assert_eq!(boss.name, "陳總經理");
         assert_eq!(boss.role, EmployeeRole::Executive);
-        assert_eq!(boss.line_user_id, "sim_boss");
+        // No env vars: only the simulator identity is bound; the empty external one is
+        // dropped instead of becoming an empty id.
+        assert_eq!(
+            boss.channel_identities,
+            BTreeMap::from([(ChannelId::new("simulator"), "sim_boss".to_string())])
+        );
 
         let ming = org
             .get_employee("emp_ming")
@@ -331,25 +354,63 @@ mod tests {
         assert_eq!(lin.allowed_tools, vec!["query_contract_templates"]);
     }
 
+    async fn who_is(org: &YamlOrgDirectory, channel: &str, user_id: &str) -> Option<String> {
+        org.find_by_channel_address(&ChannelAddress::new(channel, user_id))
+            .await
+            .expect("ok")
+            .map(|e| e.employee_id)
+    }
+
     #[tokio::test]
-    async fn env_placeholders_override_simulator_ids() {
+    async fn env_placeholders_bind_additional_channel_identities() {
         let org = YamlOrgDirectory::from_yaml_str_with_env(DEFAULT_ORG_DIRECTORY_YAML, |key| {
             match key {
                 "BOSS_LINE_USER_ID" => Some("Uboss123".to_string()),
-                "STAFF_MING_LINE_USER_ID" => Some("   ".to_string()), // blank => fallback
+                "STAFF_MING_LINE_USER_ID" => Some("   ".to_string()), // blank => unbound
                 _ => None,
             }
         })
         .expect("valid");
-        let boss = org.find_by_channel_user_id("Uboss123").await.expect("ok");
-        assert_eq!(boss.map(|e| e.employee_id), Some("emp_boss".to_string()));
-        let ming = org.find_by_channel_user_id("sim_ming").await.expect("ok");
-        assert_eq!(ming.map(|e| e.employee_id), Some("emp_ming".to_string()));
-        assert!(org
-            .find_by_channel_user_id("sim_boss")
+
+        // The boss is now one person with two addresses.
+        assert_eq!(
+            who_is(&org, "line", "Uboss123").await.as_deref(),
+            Some("emp_boss")
+        );
+        assert_eq!(
+            who_is(&org, "simulator", "sim_boss").await.as_deref(),
+            Some("emp_boss")
+        );
+        // An address is (channel, id): the right id on the wrong channel is nobody.
+        assert_eq!(who_is(&org, "simulator", "Uboss123").await, None);
+        assert_eq!(who_is(&org, "line", "sim_boss").await, None);
+
+        let ming = org
+            .get_employee("emp_ming")
             .await
             .expect("ok")
-            .is_none());
+            .expect("ming");
+        assert_eq!(ming.identity_on(&ChannelId::new("line")), None);
+        assert_eq!(
+            ming.identity_on(&ChannelId::new("simulator")),
+            Some("sim_ming")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_user_id_may_exist_on_two_channels() {
+        let yaml = r#"
+employees:
+  - { employee_id: a, name: A, role: Staff, department: d, channel_identities: { chat: "42" } }
+  - { employee_id: b, name: B, role: Staff, department: d, channel_identities: { pager: "42" } }
+  - { employee_id: c, name: C, role: Staff, department: d }
+"#;
+        let org = YamlOrgDirectory::from_yaml_str_with_env(yaml, |_| None).expect("valid");
+        assert_eq!(who_is(&org, "chat", "42").await.as_deref(), Some("a"));
+        assert_eq!(who_is(&org, "pager", "42").await.as_deref(), Some("b"));
+        // Not bound anywhere is allowed (not onboarded yet); they just cannot be reached.
+        let c = org.get_employee("c").await.expect("ok").expect("c");
+        assert!(c.channel_identities.is_empty());
     }
 
     #[test]
@@ -428,22 +489,29 @@ mod tests {
     fn invalid_directories_are_rejected() {
         let duplicate = r#"
 employees:
-  - { employee_id: a, name: A, role: Staff, department: d, line_user_id: u1 }
-  - { employee_id: a, name: B, role: Staff, department: d, line_user_id: u2 }
+  - { employee_id: a, name: A, role: Staff, department: d, channel_identities: { chat: u1 } }
+  - { employee_id: a, name: B, role: Staff, department: d, channel_identities: { chat: u2 } }
 "#;
         assert!(YamlOrgDirectory::from_yaml_str_with_env(duplicate, |_| None).is_err());
 
         let dangling_manager = r#"
 employees:
-  - { employee_id: a, name: A, role: Staff, department: d, line_user_id: u1, manager_id: ghost }
+  - { employee_id: a, name: A, role: Staff, department: d, manager_id: ghost }
 "#;
         assert!(YamlOrgDirectory::from_yaml_str_with_env(dangling_manager, |_| None).is_err());
 
-        let shared_channel = r#"
+        let shared_address = r#"
 employees:
-  - { employee_id: a, name: A, role: Staff, department: d, line_user_id: u1 }
-  - { employee_id: b, name: B, role: Staff, department: d, line_user_id: u1 }
+  - { employee_id: a, name: A, role: Staff, department: d, channel_identities: { chat: u1 } }
+  - { employee_id: b, name: B, role: Staff, department: d, channel_identities: { Chat: u1 } }
 "#;
-        assert!(YamlOrgDirectory::from_yaml_str_with_env(shared_channel, |_| None).is_err());
+        assert!(YamlOrgDirectory::from_yaml_str_with_env(shared_address, |_| None).is_err());
+
+        // A file written for the previous single-channel schema fails loudly.
+        let legacy = r#"
+employees:
+  - { employee_id: a, name: A, role: Staff, department: d, legacy_user_id: u1 }
+"#;
+        assert!(YamlOrgDirectory::from_yaml_str_with_env(legacy, |_| None).is_err());
     }
 }

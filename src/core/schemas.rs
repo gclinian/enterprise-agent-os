@@ -1,14 +1,100 @@
 //! Strongly typed domain models shared by every layer.
 //!
-//! Nothing in this module knows about LINE, SQLite, or any LLM vendor: these are the
-//! channel-agnostic, storage-agnostic contracts the agents and the workflow engine speak.
+//! Nothing in this module knows about a messaging platform, SQLite, or any LLM vendor:
+//! these are the channel-agnostic, storage-agnostic contracts the agents and the
+//! workflow engine speak.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+// ---------------------------------------------------------------------------
+// Channel-neutral addressing
+// ---------------------------------------------------------------------------
+
+/// Names one messaging channel, e.g. `line`, `slack`, `teams`, `simulator`.
+///
+/// The core never interprets the value: it only compares it, stores it, and hands it
+/// back to the messaging gateway. Which channels exist is decided by the adapters
+/// registered at startup, so adding one never touches the core.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ChannelId(String);
+
+impl ChannelId {
+    /// Ids are case-insensitive and stored lower-case (`"Slack"` and `"slack"` are the
+    /// same channel).
+    pub fn new(id: impl AsRef<str>) -> Self {
+        Self(id.as_ref().trim().to_ascii_lowercase())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for ChannelId {
+    fn from(id: String) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<&str> for ChannelId {
+    fn from(id: &str) -> Self {
+        Self::new(id)
+    }
+}
+
+impl From<&ChannelId> for ChannelId {
+    fn from(id: &ChannelId) -> Self {
+        id.clone()
+    }
+}
+
+impl From<ChannelId> for String {
+    fn from(id: ChannelId) -> Self {
+        id.0
+    }
+}
+
+impl fmt::Display for ChannelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One reachable endpoint: a user on a channel.
+///
+/// `user_id` is whatever that channel calls its users. It is opaque here: only the
+/// adapter that owns `channel` knows what it means, and the core never parses it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChannelAddress {
+    pub channel: ChannelId,
+    pub user_id: String,
+}
+
+impl ChannelAddress {
+    pub fn new(channel: impl Into<ChannelId>, user_id: impl Into<String>) -> Self {
+        Self {
+            channel: channel.into(),
+            user_id: user_id.into(),
+        }
+    }
+}
+
+impl fmt::Display for ChannelAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.channel, self.user_id)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -37,6 +123,7 @@ impl EmployeeRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmployeeProfile {
     pub employee_id: String,
     pub name: String,
@@ -46,11 +133,30 @@ pub struct EmployeeProfile {
     pub department: String,
     #[serde(default)]
     pub manager_id: Option<String>,
-    /// Channel-level identity (LINE `userId`, or a `sim_*` id in Simulator Mode).
-    pub line_user_id: String,
+    /// How to reach this person: channel id → the id that channel knows them by.
+    /// Someone can be bound on several channels, or (not onboarded yet) on none.
+    #[serde(default)]
+    pub channel_identities: BTreeMap<ChannelId, String>,
     /// Tool allow-list. The Personal Agent acting for this employee can never exceed it.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+}
+
+impl EmployeeProfile {
+    /// This person's user id on `channel`, if they are bound there.
+    pub fn identity_on(&self, channel: &ChannelId) -> Option<&str> {
+        self.channel_identities.get(channel).map(String::as_str)
+    }
+
+    pub fn address_on(&self, channel: &ChannelId) -> Option<ChannelAddress> {
+        self.identity_on(channel)
+            .map(|user_id| ChannelAddress::new(channel, user_id))
+    }
+
+    /// True when `address` is one of this person's bound identities.
+    pub fn owns_address(&self, address: &ChannelAddress) -> bool {
+        self.identity_on(&address.channel) == Some(address.user_id.as_str())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +292,10 @@ pub struct TaskContract {
     pub proposed_actions: Vec<ProposedAction>,
     pub execution_results: Vec<serde_json::Value>,
     pub final_report: Option<String>,
+    /// Where the requester asked from, and so where the closing report goes. Stored
+    /// with the task so the answer finds its way back after a restart.
+    #[serde(default)]
+    pub reply_to: Option<ChannelAddress>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -208,6 +318,7 @@ impl TaskContract {
             proposed_actions: Vec::new(),
             execution_results: Vec::new(),
             final_report: None,
+            reply_to: None,
             created_at: now,
             updated_at: now,
         }
@@ -233,18 +344,27 @@ impl TaskContract {
 // Channel-agnostic inbound events
 // ---------------------------------------------------------------------------
 
+/// What an approver decided about a pending task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum PostbackAction {
+pub enum ApprovalDecision {
     Approve,
     Reject,
 }
 
-impl PostbackAction {
-    pub fn as_str(self) -> &'static str {
+impl ApprovalDecision {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            PostbackAction::Approve => "approve",
-            PostbackAction::Reject => "reject",
+            ApprovalDecision::Approve => "approve",
+            ApprovalDecision::Reject => "reject",
+        }
+    }
+
+    /// Button caption, shared by every channel so the wording stays consistent.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            ApprovalDecision::Approve => "核准並回報老闆",
+            ApprovalDecision::Reject => "退回 / 取消",
         }
     }
 }
@@ -252,41 +372,42 @@ impl PostbackAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
-    Text {
-        text: String,
-    },
-    Audio {
-        message_id: String,
-    },
-    Postback {
-        action: PostbackAction,
+    /// A typed instruction.
+    Text { text: String },
+    /// A voice message. `message_id` is the handle the originating channel gave it;
+    /// the bytes are fetched through the messaging gateway, from that same channel.
+    Audio { message_id: String },
+    /// The approver pressed a button on an approval card.
+    Decision {
+        decision: ApprovalDecision,
         task_id: String,
         comment: Option<String>,
     },
 }
 
-/// What every channel adapter (LINE, the web simulator, later Slack/Teams) reduces an
-/// inbound webhook to before the workflow engine sees it.
+/// What every channel adapter reduces an inbound message to before the workflow engine
+/// sees it. However a platform delivers messages (webhook, socket, polling) and
+/// whatever it calls its buttons, this is the only shape that crosses into the core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedEvent {
-    /// Channel-level sender identity (e.g. LINE `userId`). Resolved to an employee by
-    /// the `OrgDirectory`; never trusted as an employee id by itself.
-    pub sender_channel_id: String,
+    /// Who sent it, as the channel knows them. This is an identity *claim*: the
+    /// `OrgDirectory` decides which employee (if any) it belongs to.
+    pub sender: ChannelAddress,
     pub payload: EventPayload,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum PostbackParseError {
-    #[error("malformed postback data: {0}")]
+pub enum DecisionParseError {
+    #[error("malformed decision data: {0}")]
     Malformed(String),
-    #[error("unsupported postback action `{0}`")]
+    #[error("unsupported decision `{0}`")]
     UnsupportedAction(String),
-    #[error("postback data is missing task_id")]
+    #[error("decision data is missing task_id")]
     MissingTaskId,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawPostback {
+struct RawDecision {
     action: String,
     #[serde(default)]
     task_id: String,
@@ -295,67 +416,70 @@ struct RawPostback {
 }
 
 impl NormalizedEvent {
-    pub fn text(sender_channel_id: impl Into<String>, text: impl Into<String>) -> Self {
+    pub fn text(sender: ChannelAddress, text: impl Into<String>) -> Self {
         Self {
-            sender_channel_id: sender_channel_id.into(),
+            sender,
             payload: EventPayload::Text { text: text.into() },
         }
     }
 
-    pub fn audio(sender_channel_id: impl Into<String>, message_id: impl Into<String>) -> Self {
+    pub fn audio(sender: ChannelAddress, message_id: impl Into<String>) -> Self {
         Self {
-            sender_channel_id: sender_channel_id.into(),
+            sender,
             payload: EventPayload::Audio {
                 message_id: message_id.into(),
             },
         }
     }
 
-    pub fn postback(
-        sender_channel_id: impl Into<String>,
-        action: PostbackAction,
+    pub fn decision(
+        sender: ChannelAddress,
+        decision: ApprovalDecision,
         task_id: impl Into<String>,
         comment: Option<String>,
     ) -> Self {
         Self {
-            sender_channel_id: sender_channel_id.into(),
-            payload: EventPayload::Postback {
-                action,
+            sender,
+            payload: EventPayload::Decision {
+                decision,
                 task_id: task_id.into(),
                 comment,
             },
         }
     }
 
-    /// Parse the url-encoded payload carried by approval buttons, e.g.
+    /// Parse the compact form produced by [`decision_data`], e.g.
     /// `action=approve&task_id=<uuid>` (optionally `&comment=...`).
-    pub fn from_postback_data(
-        sender_channel_id: impl Into<String>,
+    pub fn from_decision_data(
+        sender: ChannelAddress,
         data: &str,
-    ) -> Result<Self, PostbackParseError> {
-        let raw: RawPostback = serde_urlencoded::from_str(data)
-            .map_err(|e| PostbackParseError::Malformed(e.to_string()))?;
-        let action = match raw.action.as_str() {
-            "approve" => PostbackAction::Approve,
-            "reject" => PostbackAction::Reject,
-            other => return Err(PostbackParseError::UnsupportedAction(other.to_string())),
+    ) -> Result<Self, DecisionParseError> {
+        let raw: RawDecision = serde_urlencoded::from_str(data)
+            .map_err(|e| DecisionParseError::Malformed(e.to_string()))?;
+        let decision = match raw.action.as_str() {
+            "approve" => ApprovalDecision::Approve,
+            "reject" => ApprovalDecision::Reject,
+            other => return Err(DecisionParseError::UnsupportedAction(other.to_string())),
         };
         let task_id = raw.task_id.trim();
         if task_id.is_empty() {
-            return Err(PostbackParseError::MissingTaskId);
+            return Err(DecisionParseError::MissingTaskId);
         }
         let comment = raw
             .comment
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
-        Ok(Self::postback(sender_channel_id, action, task_id, comment))
+        Ok(Self::decision(sender, decision, task_id, comment))
     }
 }
 
-/// Build the url-encoded postback payload for an approval button.
-pub fn postback_data(action: PostbackAction, task_id: &str) -> String {
-    serde_urlencoded::to_string([("action", action.as_str()), ("task_id", task_id)])
-        .unwrap_or_else(|_| format!("action={}&task_id={}", action.as_str(), task_id))
+/// Encode a decision as one short url-encoded string. Adapters put it in whatever
+/// their platform offers for a button's callback value and feed it back through
+/// [`NormalizedEvent::from_decision_data`]; adapters whose platform carries structured
+/// callback values can build a [`NormalizedEvent::decision`] directly instead.
+pub fn decision_data(decision: ApprovalDecision, task_id: &str) -> String {
+    serde_urlencoded::to_string([("action", decision.as_str()), ("task_id", task_id)])
+        .unwrap_or_else(|_| format!("action={}&task_id={}", decision.as_str(), task_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +505,10 @@ pub struct AuditRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sender() -> ChannelAddress {
+        ChannelAddress::new("chat", "U1")
+    }
 
     #[test]
     fn status_round_trips_through_strings() {
@@ -426,14 +554,14 @@ mod tests {
     }
 
     #[test]
-    fn postback_data_round_trips() {
-        let data = postback_data(PostbackAction::Approve, "abc-123");
+    fn decision_data_round_trips() {
+        let data = decision_data(ApprovalDecision::Approve, "abc-123");
         assert_eq!(data, "action=approve&task_id=abc-123");
-        let event = NormalizedEvent::from_postback_data("U1", &data).expect("parses");
+        let event = NormalizedEvent::from_decision_data(sender(), &data).expect("parses");
         assert_eq!(
             event.payload,
-            EventPayload::Postback {
-                action: PostbackAction::Approve,
+            EventPayload::Decision {
+                decision: ApprovalDecision::Approve,
                 task_id: "abc-123".into(),
                 comment: None
             }
@@ -441,31 +569,72 @@ mod tests {
     }
 
     #[test]
-    fn postback_parsing_handles_comment_and_bad_input() {
-        let event = NormalizedEvent::from_postback_data(
-            "U1",
+    fn decision_parsing_handles_comment_and_bad_input() {
+        let event = NormalizedEvent::from_decision_data(
+            sender(),
             "action=reject&task_id=t1&comment=%E6%99%82%E9%96%93%E4%B8%8D%E5%90%88",
         )
         .expect("parses");
         assert_eq!(
             event.payload,
-            EventPayload::Postback {
-                action: PostbackAction::Reject,
+            EventPayload::Decision {
+                decision: ApprovalDecision::Reject,
                 task_id: "t1".into(),
                 comment: Some("時間不合".into())
             }
         );
         assert_eq!(
-            NormalizedEvent::from_postback_data("U1", "action=delete&task_id=t1"),
-            Err(PostbackParseError::UnsupportedAction("delete".into()))
+            NormalizedEvent::from_decision_data(sender(), "action=delete&task_id=t1"),
+            Err(DecisionParseError::UnsupportedAction("delete".into()))
         );
         assert_eq!(
-            NormalizedEvent::from_postback_data("U1", "action=approve"),
-            Err(PostbackParseError::MissingTaskId)
+            NormalizedEvent::from_decision_data(sender(), "action=approve"),
+            Err(DecisionParseError::MissingTaskId)
         );
         assert!(matches!(
-            NormalizedEvent::from_postback_data("U1", "task_id=t1"),
-            Err(PostbackParseError::Malformed(_))
+            NormalizedEvent::from_decision_data(sender(), "task_id=t1"),
+            Err(DecisionParseError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn channel_ids_are_normalised_and_work_as_map_keys() {
+        assert_eq!(ChannelId::new(" Slack "), ChannelId::new("slack"));
+        assert_eq!(
+            ChannelAddress::new("Chat", "U1").to_string(),
+            "chat:U1",
+            "user ids are opaque and keep their case"
+        );
+
+        let profile: EmployeeProfile = serde_json::from_value(serde_json::json!({
+            "employee_id": "emp_a",
+            "name": "A",
+            "role": "Staff",
+            "department": "d",
+            "channel_identities": { "Chat": "U1", "pager": "42" }
+        }))
+        .expect("deserializes");
+        assert_eq!(profile.identity_on(&ChannelId::new("chat")), Some("U1"));
+        assert_eq!(profile.identity_on(&ChannelId::new("mail")), None);
+        assert!(profile.owns_address(&ChannelAddress::new("pager", "42")));
+        assert!(!profile.owns_address(&ChannelAddress::new("pager", "43")));
+        assert!(!profile.owns_address(&ChannelAddress::new("chat", "42")));
+
+        let json = serde_json::to_value(&profile).expect("serializes");
+        assert_eq!(json["channel_identities"]["chat"], "U1");
+    }
+
+    #[test]
+    fn unknown_profile_fields_are_rejected_instead_of_silently_ignored() {
+        // A directory entry written for an older schema must fail loudly, not load as
+        // an employee nobody can reach.
+        let result = serde_json::from_value::<EmployeeProfile>(serde_json::json!({
+            "employee_id": "emp_a",
+            "name": "A",
+            "role": "Staff",
+            "department": "d",
+            "some_legacy_user_id": "U1"
+        }));
+        assert!(result.is_err());
     }
 }

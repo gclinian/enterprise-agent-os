@@ -8,7 +8,6 @@ use anyhow::Context;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
-use enterprise_agent_os::channels::base::is_simulator_user;
 use enterprise_agent_os::config::AppConfig;
 use enterprise_agent_os::core::db;
 use enterprise_agent_os::core::org::{OrgDirectory, YamlOrgDirectory, DEFAULT_ORG_DIRECTORY_YAML};
@@ -18,7 +17,7 @@ use enterprise_agent_os::llm::{
 use enterprise_agent_os::tools::mock_enterprise::LocalMockToolProvider;
 use enterprise_agent_os::tools::ToolProvider;
 use enterprise_agent_os::web::{AppState, LlmMode};
-use enterprise_agent_os::{build_app, build_state, AppDependencies};
+use enterprise_agent_os::{build_app, build_state, configured_channels, AppDependencies};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -45,6 +44,11 @@ async fn main() -> anyhow::Result<()> {
     // and workflows do not change (see src/tools/mcp_bridge.rs).
     let tool_providers: Vec<Arc<dyn ToolProvider>> = vec![Arc::new(LocalMockToolProvider::new())];
 
+    // Messaging channels. One adapter per platform that has credentials in the
+    // environment; none at all means Simulator Mode. Agents and workflows are the
+    // same either way (see `configured_channels` for how to add a platform).
+    let channels = configured_channels(&config).context("could not start a channel adapter")?;
+
     let state = build_state(AppDependencies {
         config: config.clone(),
         pool,
@@ -52,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
         llm,
         llm_mode,
         tool_providers,
+        channels,
     })
     .await
     .context("could not assemble application")?;
@@ -68,8 +73,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    log_startup_summary(&config, llm_mode);
-    warn_about_unbound_line_users(&config, &state).await?;
+    log_startup_summary(&config, &state, llm_mode);
+    warn_about_unreachable_employees(&state).await?;
     let app = build_app(state, &config);
     let listener = TcpListener::bind(config.bind_addr())
         .await
@@ -123,42 +128,57 @@ fn build_llm_client(config: &AppConfig) -> anyhow::Result<(Arc<dyn LlmClient>, L
     Ok((Arc::new(client), LlmMode::Live))
 }
 
-/// With LINE live, an employee who still has a `sim_*` channel id cannot be reached on
-/// a phone: their cards only show up on the dashboard. Say so at startup instead of
-/// letting a task sit in `AwaitingApproval` with nobody able to tap the button.
-async fn warn_about_unbound_line_users(config: &AppConfig, state: &AppState) -> anyhow::Result<()> {
-    if !config.line_enabled() {
-        return Ok(());
-    }
-    let unbound: Vec<String> = state
+/// An employee who is not bound on any connected channel cannot be sent an approval
+/// card. Say so at startup instead of letting a task sit in `AwaitingApproval` with
+/// nobody able to press the button.
+async fn warn_about_unreachable_employees(state: &AppState) -> anyhow::Result<()> {
+    let connected = state.channels.channel_ids();
+    let unreachable: Vec<String> = state
         .org
         .list_employees()
         .await
         .context("could not read org directory")?
         .into_iter()
-        .filter(|employee| is_simulator_user(&employee.line_user_id))
+        .filter(|employee| {
+            !connected
+                .iter()
+                .any(|channel| employee.identity_on(channel).is_some())
+        })
         .map(|employee| format!("{} ({})", employee.name, employee.employee_id))
         .collect();
-    if !unbound.is_empty() {
+    if !unreachable.is_empty() {
+        let connected: Vec<&str> = connected.iter().map(|channel| channel.as_str()).collect();
         tracing::warn!(
-            employees = %unbound.join(", "),
-            "LINE is live but these employees have no real LINE userId yet. Messages to them \
-             appear only on the dashboard. Have each person message the bot, copy the logged \
-             user_id into .env (BOSS_LINE_USER_ID / STAFF_MING_LINE_USER_ID / ...), and restart."
+            employees = %unreachable.join(", "),
+            connected_channels = %connected.join(", "),
+            "these employees have no identity on any connected channel, so messages to them \
+             cannot be delivered. Have each person message the bot, copy the user id it \
+             replies with into their `channel_identities` in the org directory (for the demo \
+             roster: BOSS_LINE_USER_ID / STAFF_MING_LINE_USER_ID / ... in .env), and restart."
         );
     }
     Ok(())
 }
 
-fn log_startup_summary(config: &AppConfig, llm_mode: LlmMode) {
-    if config.line_enabled() {
-        tracing::info!(
-            "channel: LINE Live. Point the LINE webhook at https://<public-host>/webhook/line"
-        );
-    } else {
-        tracing::info!(
-            "channel: Simulator Mode (LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN not set)"
-        );
+fn log_startup_summary(config: &AppConfig, state: &AppState, llm_mode: LlmMode) {
+    let external: Vec<_> = state
+        .meta
+        .channels
+        .iter()
+        .filter(|channel| !channel.simulator)
+        .collect();
+    if external.is_empty() {
+        tracing::info!("channels: Simulator Mode (no external messaging channel is configured)");
+    }
+    for channel in external {
+        if channel.webhook {
+            tracing::info!(
+                "channel `{id}` is live. Point its webhook at https://<public-host>/webhook/{id}",
+                id = channel.id
+            );
+        } else {
+            tracing::info!("channel `{}` is live (outbound only)", channel.id);
+        }
     }
     tracing::info!(
         llm = ?llm_mode,
@@ -168,15 +188,19 @@ fn log_startup_summary(config: &AppConfig, llm_mode: LlmMode) {
         stt_model = %config.stt_model,
         "model routing"
     );
-    if config.simulator_input_enabled() {
-        if config.line_enabled() {
+    let live = state.meta.channels.iter().any(|channel| !channel.simulator);
+    if state.meta.simulator_input_enabled {
+        if live {
             tracing::warn!(
-                "SIMULATOR_INPUT is forced on while LINE is live: anyone who can reach this \
-                 server can act as any employee through /api/simulator/*"
+                "SIMULATOR_INPUT is forced on while a real channel is live: anyone who can \
+                 reach this server can act as any employee through /api/simulator/*"
             );
         }
     } else {
-        tracing::info!("simulator input endpoints are disabled (LINE is configured)");
+        tracing::info!(
+            "the simulator channel is off (a real channel is connected); the dashboard only \
+             mirrors the live conversation"
+        );
     }
 }
 

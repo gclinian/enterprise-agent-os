@@ -15,15 +15,28 @@ pub enum ConfigError {
     },
 }
 
-/// Whether the web simulator may *inject* events (send text / tap buttons as any
-/// employee). Those endpoints are unauthenticated impersonation by design, so they are
-/// on for local Simulator Mode and off as soon as real LINE credentials are present.
+/// Whether the simulator channel is live: the dashboard may *inject* events (send text
+/// / tap buttons as any employee) and people can be reached on their simulator
+/// identity. Those endpoints are unauthenticated impersonation by design, so the
+/// simulator is on for local Simulator Mode and off as soon as a real channel is
+/// connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimulatorInput {
-    /// Enabled in Simulator Mode, disabled when LINE is configured.
+    /// Enabled when no external channel is connected, disabled otherwise.
     Auto,
     On,
     Off,
+}
+
+impl SimulatorInput {
+    /// `external_channel_connected`: at least one real messaging channel is live.
+    pub fn resolve(self, external_channel_connected: bool) -> bool {
+        match self {
+            SimulatorInput::On => true,
+            SimulatorInput::Off => false,
+            SimulatorInput::Auto => !external_channel_connected,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +61,9 @@ pub struct AppConfig {
     pub stt_base_url: Option<String>,
     pub stt_api_key: Option<String>,
 
-    /// `None` when either LINE credential is missing: the app boots in Simulator Mode.
+    /// Credentials of each external channel adapter this build knows how to start.
+    /// `None` when either LINE credential is missing. With no external channel at
+    /// all the app boots in Simulator Mode.
     pub line: Option<LineConfig>,
     pub simulator_input: SimulatorInput,
     /// Extra origins allowed to call the API cross-origin. Empty = same-origin only.
@@ -158,12 +173,11 @@ impl AppConfig {
         !self.llm_api_key.is_empty()
     }
 
+    /// What the configuration alone implies. The running app decides from the
+    /// channels actually registered (see `build_state`), which is the same answer
+    /// unless adapters were injected directly.
     pub fn simulator_input_enabled(&self) -> bool {
-        match self.simulator_input {
-            SimulatorInput::On => true,
-            SimulatorInput::Off => false,
-            SimulatorInput::Auto => !self.line_enabled(),
-        }
+        self.simulator_input.resolve(self.line_enabled())
     }
 }
 

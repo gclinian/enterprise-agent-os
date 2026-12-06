@@ -1,30 +1,33 @@
 //! HTTP surface: the embedded Control Tower dashboard, the read APIs it polls, the
-//! dual-phone simulator endpoints, and the LINE webhook.
+//! dual-phone simulator endpoints, and one webhook route shared by every channel.
 //!
-//! Handlers are thin. Simulator input and LINE webhooks are both reduced to a
-//! `NormalizedEvent` and handed to the same `TaskWorkflowEngine`, so what the simulator
-//! exercises *is* the production pipeline.
+//! Handlers are thin and know no messaging platform by name. `POST /webhook/{channel}`
+//! hands the raw request to whichever adapter is registered under that id; the adapter
+//! authenticates it and returns `NormalizedEvent`s. Simulator input produces the same
+//! events, so what the simulator exercises *is* the production pipeline.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agents::TaskWorkflowEngine;
-use crate::channels::line::SIGNATURE_HEADER;
-use crate::channels::{InMemorySimulatorChannel, LineChannelAdapter, SimulatorMessage};
+use crate::channels::{ChannelHub, ConversationFeed, FeedMessage, SimulatorChannel};
 use crate::core::audit::AuditLogger;
 use crate::core::db::TaskRepository;
+use crate::core::messaging::ChannelError;
 use crate::core::org::OrgDirectory;
-use crate::core::schemas::{AuditRecord, EmployeeProfile, NormalizedEvent, TaskContract};
+use crate::core::schemas::{
+    AuditRecord, ChannelAddress, ChannelId, EmployeeProfile, NormalizedEvent, TaskContract,
+};
 use crate::error::AppError;
 use crate::tools::{ToolDefinition, ToolRegistry};
 
@@ -39,8 +42,20 @@ const MAX_SIMULATOR_TEXT_CHARS: usize = 2000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelMode {
+    /// No external channel: everything happens on the dashboard's phone mock-ups.
     Simulator,
-    Line,
+    /// At least one real messaging channel is connected.
+    Live,
+}
+
+/// One connected channel, as shown in the dashboard header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelInfo {
+    pub id: ChannelId,
+    /// Accepts inbound requests at `POST /webhook/{id}`.
+    pub webhook: bool,
+    /// The built-in simulator channel rather than a real platform.
+    pub simulator: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,6 +77,8 @@ pub struct ModelNames {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuntimeMeta {
     pub mode: ChannelMode,
+    /// Connected channels in routing-priority order.
+    pub channels: Vec<ChannelInfo>,
     pub llm_mode: LlmMode,
     pub simulator_input_enabled: bool,
     pub models: ModelNames,
@@ -75,8 +92,12 @@ pub struct AppState {
     pub audit: Arc<AuditLogger>,
     pub org: Arc<dyn OrgDirectory>,
     pub tools: Arc<ToolRegistry>,
-    pub simulator: Arc<InMemorySimulatorChannel>,
-    pub line: Option<Arc<LineChannelAdapter>>,
+    /// Every connected channel, behind one router.
+    pub channels: Arc<ChannelHub>,
+    /// Transcript of what was said on all channels (dashboard, tests).
+    pub feed: Arc<ConversationFeed>,
+    /// The simulator channel; registered with `channels` only while it is enabled.
+    pub simulator: Arc<SimulatorChannel>,
     pub meta: Arc<RuntimeMeta>,
 }
 
@@ -93,13 +114,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/simulator/messages", get(simulator_messages))
         .route("/api/simulator/text", post(simulator_text))
         .route("/api/simulator/postback", post(simulator_postback))
-        .route("/webhook/line", post(line_webhook))
+        .route("/webhook/{channel}", post(channel_webhook))
         .with_state(state)
 }
 
-/// Run the workflow off the request path. LINE expects a fast 200, and an LLM-driven
+/// Accept one inbound event from any channel: note it in the transcript (so the
+/// dashboard shows both sides of the chat), then run the workflow off the request
+/// path. Messaging platforms expect a fast answer to their webhook, and an LLM-driven
 /// prep run takes seconds; progress is observable through the polling APIs.
-fn spawn_event(state: &AppState, event: NormalizedEvent) {
+async fn ingest(state: &AppState, event: NormalizedEvent) {
+    state.channels.record_inbound(&event).await;
     let engine = Arc::clone(&state.engine);
     tokio::spawn(async move {
         match engine.handle_incoming_event(event).await {
@@ -176,30 +200,35 @@ async fn audit_logs(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-struct SimulatorMessageView {
+struct FeedMessageView {
     #[serde(flatten)]
-    message: SimulatorMessage,
-    /// The employee behind `user_id`, when the channel id is bound to one.
+    message: FeedMessage,
+    /// The employee behind (`channel`, `user_id`), when that address is bound to one.
     employee_id: Option<String>,
 }
 
+/// The conversation on every connected channel, oldest first. The dashboard's phones
+/// group it by employee, so one person's chat reads the same whichever channel they
+/// are actually on.
 async fn simulator_messages(
     State(state): State<AppState>,
-) -> Result<Json<Vec<SimulatorMessageView>>, AppError> {
-    let by_channel_id: HashMap<String, String> = state
-        .org
-        .list_employees()
-        .await?
-        .into_iter()
-        .map(|employee| (employee.line_user_id, employee.employee_id))
-        .collect();
+) -> Result<Json<Vec<FeedMessageView>>, AppError> {
+    let mut by_address: HashMap<ChannelAddress, String> = HashMap::new();
+    for employee in state.org.list_employees().await? {
+        for (channel, user_id) in &employee.channel_identities {
+            by_address.insert(
+                ChannelAddress::new(channel, user_id.clone()),
+                employee.employee_id.clone(),
+            );
+        }
+    }
     let views = state
-        .simulator
+        .feed
         .messages()
         .await
         .into_iter()
-        .map(|message| SimulatorMessageView {
-            employee_id: by_channel_id.get(&message.user_id).cloned(),
+        .map(|message| FeedMessageView {
+            employee_id: by_address.get(&message.address()).cloned(),
             message,
         })
         .collect();
@@ -215,7 +244,7 @@ struct SimulatorTextRequest {
 #[derive(Debug, Deserialize)]
 struct SimulatorPostbackRequest {
     employee_id: String,
-    /// Exactly what a LINE postback button carries, e.g. `action=approve&task_id=...`.
+    /// What the tapped button carries, e.g. `action=approve&task_id=...`.
     data: String,
 }
 
@@ -230,22 +259,32 @@ fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError>
 }
 
 /// The simulator lets the caller act as any employee, which is the point of a demo
-/// tool and exactly why it is switched off when real LINE credentials are configured.
+/// tool and exactly why it is switched off once a real channel is connected. Returns
+/// the address that employee speaks from on the simulator channel.
 async fn simulator_persona(
     state: &AppState,
     employee_id: &str,
-) -> Result<EmployeeProfile, AppError> {
+) -> Result<ChannelAddress, AppError> {
     if !state.meta.simulator_input_enabled {
         return Err(AppError::Forbidden(
-            "simulator input is disabled while LINE is configured (set SIMULATOR_INPUT=on to override)"
+            "simulator input is disabled while an external channel is connected \
+             (set SIMULATOR_INPUT=on to override)"
                 .to_string(),
         ));
     }
-    state
+    let employee = state
         .org
         .get_employee(employee_id)
         .await?
-        .ok_or_else(|| AppError::NotFound(format!("unknown employee `{employee_id}`")))
+        .ok_or_else(|| AppError::NotFound(format!("unknown employee `{employee_id}`")))?;
+    employee
+        .address_on(&SimulatorChannel::channel_id())
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "employee `{employee_id}` has no `{}` entry under channel_identities",
+                SimulatorChannel::channel_id()
+            ))
+        })
 }
 
 async fn simulator_text(
@@ -264,9 +303,7 @@ async fn simulator_text(
         )));
     }
 
-    let event = NormalizedEvent::text(persona.line_user_id, text);
-    state.simulator.record_inbound(&event).await;
-    spawn_event(&state, event);
+    ingest(&state, NormalizedEvent::text(persona, text)).await;
     Ok(accepted())
 }
 
@@ -276,46 +313,47 @@ async fn simulator_postback(
 ) -> Result<impl IntoResponse, AppError> {
     let request = parse_json(payload)?;
     let persona = simulator_persona(&state, &request.employee_id).await?;
-    let event = NormalizedEvent::from_postback_data(persona.line_user_id, &request.data)
+    let event = NormalizedEvent::from_decision_data(persona, &request.data)
         .map_err(|error| AppError::BadRequest(error.to_string()))?;
 
-    state.simulator.record_inbound(&event).await;
-    spawn_event(&state, event);
+    ingest(&state, event).await;
     Ok(accepted())
 }
 
 // ---------------------------------------------------------------------------
-// LINE webhook
+// Channel webhooks
 // ---------------------------------------------------------------------------
 
-/// `POST /webhook/line`. The signature is verified against the raw body bytes before
-/// anything is parsed; unsigned or tampered requests never reach the engine.
-async fn line_webhook(
+/// `POST /webhook/{channel}`: the inbound door for every messaging platform.
+///
+/// The route knows nothing about any of them. It looks up the adapter registered under
+/// `channel` and hands it the untouched headers and raw body; authenticating the
+/// request (signatures, tokens, whatever that platform uses) and parsing it are the
+/// adapter's job. Requests for a channel that is not connected get `404`; requests
+/// the adapter cannot authenticate get `401` and never reach the engine.
+async fn channel_webhook(
     State(state): State<AppState>,
+    Path(channel): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, AppError> {
-    let line = state.line.as_ref().ok_or_else(|| {
-        AppError::ServiceUnavailable(
-            "LINE is not configured; running in Simulator Mode".to_string(),
-        )
-    })?;
+) -> Result<Response, AppError> {
+    let channel = ChannelId::new(channel);
+    let outcome = state
+        .channels
+        .receive_webhook(&channel, &headers, &body)
+        .await
+        .map_err(|error| {
+            if matches!(error, ChannelError::Unauthorized(_)) {
+                tracing::warn!(%channel, %error, "rejected a webhook that failed authentication");
+            }
+            AppError::from(error)
+        })?;
 
-    let signature = headers
-        .get(SIGNATURE_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| AppError::Unauthorized("missing X-Line-Signature header".to_string()))?;
-    if !line.verify_signature(&body, signature) {
-        tracing::warn!("rejected LINE webhook with an invalid signature");
-        return Err(AppError::Unauthorized(
-            "invalid X-Line-Signature".to_string(),
-        ));
+    for event in outcome.events {
+        ingest(&state, event).await;
     }
-
-    for event in line.parse_webhook(&body)? {
-        // Mirror what the human said so the dashboard shows both sides of the chat.
-        state.simulator.record_inbound(&event).await;
-        spawn_event(&state, event);
-    }
-    Ok(StatusCode::OK)
+    Ok(match outcome.reply {
+        Some(reply) => ([(header::CONTENT_TYPE, reply.content_type)], reply.body).into_response(),
+        None => StatusCode::OK.into_response(),
+    })
 }
